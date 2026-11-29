@@ -51,8 +51,15 @@ hop's state), so no batching is possible. Measured on a GTX 1080 / desktop CPU:
 | DirectML        | 4.5 ms  | 7.2 ms  |
 | DirectML, state kept on GPU (IO binding) | 6.2 ms | 9.4 ms |
 
-Per-dispatch overhead dominates on the GPU, so on most machines Auto picks the CPU at roughly 14%
-of one core. GPU is still available for systems where the CPU is the bottleneck.
+Per-dispatch overhead dominates on the GPU. It doesn't even save CPU: total process CPU was 13.4% of
+one core on the CPU backend and 19.7% on DirectML, since the driver work outweighs the inference it
+offloads. So on most machines Auto picks the CPU. GPU stays available for systems where it wins.
+
+### Quality check
+
+On the DeepFilterNet street-noise sample, non-speech segments drop from -27.9 dB to -50.7 dB
+(23 dB removed), while speech segments go from -16.1 to -18.4 dB (mostly the removed noise). The
+Rust pipeline matches the Python reference implementation to within 3e-5.
 
 ### Not ducking other audio
 
