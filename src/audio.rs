@@ -165,7 +165,7 @@ fn run(
         let _ = session.set_display_name("Voice Isolation");
     }
 
-    let silence = vec![0u8; HOP * 4];
+    let silence = vec![0u8; HOP * 2 * 4];
     render_client.write_to_device(&silence, None)?;
     render.start_stream()?;
     capture.start_stream()?;
@@ -181,6 +181,11 @@ fn run(
     let mut hop = [0f32; HOP];
     let mut bytes: Vec<u8> = Vec::with_capacity(render_size * 4);
     let mut was_enabled = shared.enabled.load(Relaxed);
+    let mut level = (HOP * 9 / 4) as f32;
+    let default_id = || enumerator.get_default_device(Direction::Capture).and_then(|d| d.get_id()).ok();
+    let follow_default = settings.input_device.is_none();
+    let start_default = default_id();
+    let mut last_poll = Instant::now();
 
     let result = loop {
         if shared.quit.load(Relaxed) || shared.generation.load(Relaxed) != generation {
@@ -188,6 +193,12 @@ fn run(
         }
         if event.wait_for_event(1000).is_err() {
             break Err(anyhow!("Microphone stopped responding"));
+        }
+        if follow_default && last_poll.elapsed() > Duration::from_secs(2) {
+            last_poll = Instant::now();
+            if default_id() != start_default {
+                break Ok(());
+            }
         }
         let enabled_now = shared.enabled.load(Relaxed);
         if enabled_now && !was_enabled {
@@ -228,21 +239,26 @@ fn run(
         shared.level_in.set(peak_in.max(shared.level_in.get() * 0.8));
         shared.level_out.set(peak_out.max(shared.level_out.get() * 0.8));
 
-        // Keep the cable queue at ~1-3 hops to absorb clock drift between devices.
+        // Hold the cable queue near 2.25 hops (a hop can arrive 20 ms apart); drift is absorbed one sample at a time.
         let padding = render.get_current_padding()? as usize;
         let space = render_size - padding;
         let queued = padding + out.len();
-        if queued > HOP * 3 {
-            let drop = (queued - HOP * 2).min(out.len());
-            out.drain(..drop);
+        level = level * 0.99 + queued as f32 * 0.01;
+        if queued > HOP * 5 {
+            out.drain(..(queued - HOP * 2).min(out.len()));
+            level = (HOP * 2) as f32;
+        } else if level > (HOP * 11 / 4) as f32 {
+            stretch(&mut out, -1);
+        } else if level < (HOP * 7 / 4) as f32 {
+            stretch(&mut out, 1);
         }
         let n = out.len().min(space);
         bytes.clear();
         for s in out.drain(..n) {
             bytes.extend_from_slice(&s.to_le_bytes());
         }
-        if padding + n < HOP / 2 && space - n >= HOP / 2 {
-            bytes.resize(bytes.len() + HOP / 2 * 4, 0);
+        if padding + n < HOP / 8 && space - n >= HOP / 4 {
+            bytes.resize(bytes.len() + HOP / 4 * 4, 0);
         }
         if !bytes.is_empty() {
             render_client.write_to_device(&bytes, None)?;
@@ -253,6 +269,32 @@ fn run(
     let _ = render.stop_stream();
     shared.set_status(|s| s.running = false);
     result
+}
+
+const XFADE: usize = 96;
+
+fn stretch(out: &mut VecDeque<f32>, delta: i32) {
+    if out.len() <= XFADE + 1 {
+        return;
+    }
+    let mut src = [0f32; XFADE];
+    for (d, s) in src.iter_mut().zip(out.iter()) {
+        *d = *s;
+    }
+    let m = (XFADE as i32 + delta) as usize;
+    let at = |j: usize| {
+        let x = j as f32 * (XFADE - 1) as f32 / (m - 1) as f32;
+        let i = (x as usize).min(XFADE - 2);
+        src[i] + (src[i + 1] - src[i]) * (x - i as f32)
+    };
+    if delta < 0 {
+        out.pop_front();
+    } else {
+        out.push_front(0.0);
+    }
+    for j in 0..m {
+        out[j] = at(j);
+    }
 }
 
 pub fn list_inputs() -> Vec<(String, String)> {
@@ -307,5 +349,11 @@ fn boost_thread() {
     let mut idx = 0u32;
     unsafe {
         let _ = AvSetMmThreadCharacteristicsW(w!("Pro Audio"), &mut idx);
+        #[cfg(target_arch = "x86_64")]
+        #[allow(deprecated)]
+        {
+            use std::arch::x86_64::{_mm_getcsr, _mm_setcsr};
+            _mm_setcsr(_mm_getcsr() | 0x8040);
+        }
     }
 }

@@ -17,6 +17,23 @@ NVIDIA RTX Voice and Krisp that shows up as a normal microphone in any app.
 
 Closing the window keeps it running in the tray. Right-click the tray icon to toggle or quit.
 
+In Discord, turn off its own noise suppression (Krisp) to avoid double processing, and keep Echo
+Cancellation on if you use speakers.
+
+## What it removes
+
+Measured with `scripts/eval.py` (real recordings, speech + noise at 0 and 10 dB SNR):
+
+| Sound                                   | Removed      |
+|-----------------------------------------|--------------|
+| Keyboard, mouse clicks, door knocks     | 18–43 dB     |
+| Birds, dogs, vacuum / fans              | 23–58 dB     |
+| Crying baby, laughing                   | 3–7 dB       |
+
+Clean speech passes through essentially unchanged (40 dB SI-SDR). Like every general-purpose
+voice model, it keeps *human* sounds such as screaming kids or a TV voice, because those are
+voices too. Speaker-specific profiles are the planned fix for that (see the design doc).
+
 ## Build
 
 ```
@@ -25,6 +42,9 @@ cargo build --release
 
 This needs Rust and the MSVC toolchain. ONNX Runtime is linked statically, and `DirectML.dll` is
 copied next to the exe and must be shipped with it.
+
+Evaluate with `python scripts/eval.py target/release/voice-isolation.exe`, or denoise a
+48 kHz mono file with `voice-isolation.exe --process in.wav out.wav`.
 
 ## How it works
 

@@ -39,8 +39,9 @@ in and out explicitly. Full-band 48 kHz, ~2M parameters, embedded in the binary.
 ### GPU vs CPU
 
 Inference runs through ONNX Runtime with DirectML (any DX12 GPU) or the CPU, chosen with the
-**Engine** setting. **Auto** builds both and benchmarks 200 hops at startup, then keeps the one with
-the lower p99 latency.
+**Engine** setting. **Auto** benchmarks the CPU first and keeps it if its p99 is under 40% of the
+10.7 ms budget. Only otherwise does it load DirectML, benchmark it too, and keep the faster one.
+Most machines never load the GPU runtime.
 
 This matters because the model is tiny and strictly sequential (each hop depends on the previous
 hop's state), so no batching is possible. Measured on a GTX 1080 / desktop CPU:
@@ -53,13 +54,31 @@ hop's state), so no batching is possible. Measured on a GTX 1080 / desktop CPU:
 
 Per-dispatch overhead dominates on the GPU. It doesn't even save CPU: total process CPU was 13.4% of
 one core on the CPU backend and 19.7% on DirectML, since the driver work outweighs the inference it
-offloads. So on most machines Auto picks the CPU. GPU stays available for systems where it wins.
+offloads. RTX Voice can use the GPU profitably because it runs a larger model on TensorRT with tensor
+cores. Parallelism doesn't help a causal stream, since each frame needs the previous frame's state
+and the audio arrives in real time. TensorRT/CUDA graphs were considered and rejected: they're
+NVIDIA-only, need a runtime of over 1 GB, are dropping Pascal support, and can't win much on a graph
+this small.
+
+Denormal floats are flushed to zero (ORT option plus FTZ/DAZ on the audio thread) so that decaying
+recurrent state during long silences can't cause CPU spikes.
 
 ### Quality check
 
-On the DeepFilterNet street-noise sample, non-speech segments drop from -27.9 dB to -50.7 dB
-(23 dB removed), while speech segments go from -16.1 to -18.4 dB (mostly the removed noise). The
-Rust pipeline matches the Python reference implementation to within 3e-5.
+`scripts/eval.py` mixes clean speech (2 speakers) with ESC-50 noise clips at 0 and 10 dB SNR. It runs
+them through the real engine (`--process`) and reports SI-SDR plus the noise removed on
+noise-only input:
+
+| Noise                          | Removed  | SI-SDR at 0 dB SNR, in → out |
+|--------------------------------|----------|-----------------------------|
+| keyboard / mouse / door knock  | 18–43 dB | 0 → 10–15 dB                |
+| birds / dog / vacuum           | 23–58 dB | 0 → 7–20 dB                 |
+| crying baby / laughing         | 3–7 dB   | 0 → 4–8 dB                  |
+| (clean speech, no noise)       |          | 40.5 dB (essentially unmodified) |
+
+Human vocal sounds largely pass, because the model is trained to keep voices. Only speaker-specific
+conditioning can fix that (see Future). The Rust pipeline matches the Python reference
+implementation to within 3e-5.
 
 ### Not ducking other audio
 
@@ -75,9 +94,20 @@ communications ducking: when it detects a communications stream it lowers everyt
 
 ### Clock drift
 
-The mic and the cable run on independent clocks. The render queue (device padding + pending
-samples) is held between ~1 and ~3 hops: excess is dropped, and a short silence pad is inserted if
-the cable is about to underrun. End-to-end added latency is roughly model lookahead + 1–2 hops.
+The mic and the cable run on independent clocks. A smoothed measure of the render queue (device
+padding + pending samples) is held between 1.75 and 2.75 hops. The floor is set by capture delivering
+480-sample packets while the model needs 512-sample hops, so consecutive hops can arrive 20 ms apart.
+Drift is corrected one sample per callback by resampling a 2 ms window (96 → 95 or 97 samples), an
+inaudible micro time-stretch that can track up to ~2000 ppm. Hard drops and silence pads remain only
+as emergency fallbacks. In a 60 s bypass recording with no noise processing, nothing was dropped or
+padded.
+
+### Device handling
+
+- Only one instance runs (named mutex). A second launch shows the existing window.
+- With "System default" selected, the default mic is polled every 2 s and the stream follows changes.
+- If the default is itself a virtual mic (VB-CABLE, RTX Voice, NVIDIA Broadcast, Krisp), the first
+  physical mic is used instead, which prevents silence and feedback loops through the cable.
 
 ### UI
 
@@ -99,5 +129,11 @@ Settings live in `%APPDATA%\VoiceIsolation\config.json`.
 
 - First-party signed virtual mic driver (removes the VB-CABLE dependency).
 - Optional denoising of incoming audio (speakers).
-- Suppression strength (mix in attenuated original audio).
+- **Voice profiles**: enroll a short recording and condition on a speaker embedding (target-speaker
+  extraction) to drop other voices, kids and TV. Opt-in only, because it conflicts with several
+  people sharing one mic.
+- **Echo cancellation** before the model, using a speaker loopback as reference. Deferred because call
+  apps already run AEC on the virtual mic, and Windows' built-in AEC requires the Communications
+  category, which triggers ducking.
+- Suppression strength (mix in delay-aligned attenuated original audio) if users find speech damage.
 - macOS (CoreAudio + an AudioServerPlugIn virtual device) and Linux (PipeWire virtual source).

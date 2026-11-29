@@ -9,6 +9,7 @@ edition = "2024"
 anyhow = "1.0.105"
 dirs = "7"
 eframe = { version = "0.37", default-features = false, features = ["glow", "default_fonts"] }
+hound = "3"
 ort = { version = "=2.0.0-rc.15", features = ["directml", "ndarray"] }
 raw-window-handle = "0.6"
 serde = { version = "1.0.229", features = ["derive"] }

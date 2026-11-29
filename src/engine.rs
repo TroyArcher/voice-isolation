@@ -48,11 +48,14 @@ impl Denoiser {
             Backend::Gpu => Self::build(true),
             Backend::Auto => {
                 let mut cpu = Self::build(false)?;
-                let Ok(mut gpu) = Self::build(true) else {
-                    cpu.note = "GPU unavailable".into();
+                let c = cpu.benchmark()?;
+                cpu.reset();
+                cpu.note = format!("CPU p99 {:.1} ms", c / 1e3);
+                if c < HOP_BUDGET_US * 0.4 {
                     return Ok(cpu);
-                };
-                let (c, g) = (cpu.benchmark()?, gpu.benchmark()?);
+                }
+                let Ok(mut gpu) = Self::build(true) else { return Ok(cpu) };
+                let g = gpu.benchmark()?;
                 let mut best = if g < c { gpu } else { cpu };
                 best.reset();
                 best.note = format!("p99: GPU {:.1} ms, CPU {:.1} ms", g / 1e3, c / 1e3);
@@ -135,6 +138,7 @@ impl Denoiser {
 fn session(env: &Environment, gpu: bool) -> ort::Result<Session> {
     let mut b = Session::builder(env)?
         .with_optimization_level(GraphOptimizationLevel::All)?
+        .with_flush_to_zero()?
         .with_intra_threads(1)?
         .with_inter_threads(1)?;
     b = if gpu {
