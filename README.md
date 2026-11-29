@@ -4,7 +4,7 @@ Real-time AI noise removal for your microphone on Windows. A lightweight, open r
 NVIDIA RTX Voice and Krisp that shows up as a normal microphone in any app.
 
 - **Studio-grade suppression:** [DeepFilterNet3](https://github.com/Rikorose/DeepFilterNet), full-band 48 kHz
-- **Light:** ~1.5 ms of one CPU core per 10.7 ms of audio, or GPU via DirectML (auto-selected)
+- **Light:** ~12% of one CPU core, ~26 MB of memory in the tray, or GPU via DirectML (auto-selected)
 - **No side effects:** never lowers your game or music volume, and never touches your speakers
 - **Minimal:** one small window, lives in the tray
 
@@ -26,9 +26,9 @@ Measured with `scripts/eval.py` (real recordings, speech + noise at 0 and 10 dB 
 
 | Sound                                   | Removed      |
 |-----------------------------------------|--------------|
-| Keyboard, mouse clicks, door knocks     | 18–43 dB     |
-| Birds, dogs, vacuum / fans              | 23–58 dB     |
-| Crying baby, laughing                   | 3–7 dB       |
+| Keyboard, mouse clicks, door knocks     | 19–47 dB     |
+| Birds, dogs, vacuum / fans              | 24–71 dB     |
+| Crying baby, laughing                   | 3–8 dB       |
 
 Clean speech passes through essentially unchanged (40 dB SI-SDR). Like every general-purpose
 voice model, it keeps *human* sounds such as screaming kids or a TV voice, because those are

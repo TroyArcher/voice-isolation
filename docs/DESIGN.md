@@ -63,6 +63,38 @@ this small.
 Denormal floats are flushed to zero (ORT option plus FTZ/DAZ on the audio thread) so that decaying
 recurrent state during long silences can't cause CPU spikes.
 
+### Model graph changes
+
+`models/deepfilternet3_streaming.onnx` is the torchDF export with two edits, both verified with
+`scripts/eval.py`:
+
+1. Its inverse real FFT was a dense 513×2×1024 `Einsum`: 1M multiply-adds and 4 MB of weights
+   streamed from RAM on every hop. It was replaced with an ONNX `DFT` on the conjugate-symmetric
+   spectrum. The output is identical (within 3e-5), inference is 1.22x faster, and the model shrank
+   from 12.9 MB to 8.7 MB.
+2. DeepFilterNet's post-filter (β = 0.02, as in libDF) was spliced in before synthesis. It removes
+   2.8 dB more noise on average (1.9x less residual energy), with SI-SDR and clean-speech passthrough
+   unchanged. It costs about 0.1 ms per hop.
+
+### Optimization log
+
+| Metric                                  | v0.1.0   | now      |
+|-----------------------------------------|----------|----------|
+| Inference RTF (120 s file, 1 thread)    | 0.104    | 0.095    |
+| Live CPU (one core)                     | 13.4%    | 12.6%    |
+| Private memory, started in tray         | 108 MB   | 26 MB    |
+| Mean noise removed (eval suite)         | 28.6 dB  | 31.4 dB  |
+| Clean-speech SI-SDR (speaker A)         | 40.5 dB  | 40.5 dB  |
+| Drift corrections                       | 512-sample cuts | 1-sample stretches, no gaps in 60 s |
+| Release zip                             | 27.7 MB  | 26.4 MB  |
+
+Tried and rejected: libDF/tract (RTF 0.113, slower), graph optimization levels and onnxsim (no
+change), `MatMul` in place of the `Einsum` (no change, still memory-bound), post-filter β = 0.05
+(slightly hurts speech), and a direct-to-float capture path (no measurable CPU change).
+
+The UI is created only while its window is open. When started in the tray (autostart), no GL context
+exists. After the window has been opened once, the NVIDIA GL driver keeps about 70 MB cached.
+
 ### Quality check
 
 `scripts/eval.py` mixes clean speech (2 speakers) with ESC-50 noise clips at 0 and 10 dB SNR. It runs
@@ -71,9 +103,9 @@ noise-only input:
 
 | Noise                          | Removed  | SI-SDR at 0 dB SNR, in → out |
 |--------------------------------|----------|-----------------------------|
-| keyboard / mouse / door knock  | 18–43 dB | 0 → 10–15 dB                |
-| birds / dog / vacuum           | 23–58 dB | 0 → 7–20 dB                 |
-| crying baby / laughing         | 3–7 dB   | 0 → 4–8 dB                  |
+| keyboard / mouse / door knock  | 19–47 dB | 0 → 10–15 dB                |
+| birds / dog / vacuum           | 24–71 dB | 0 → 7–20 dB                 |
+| crying baby / laughing         | 3–8 dB   | 0 → 4–8 dB                  |
 | (clean speech, no noise)       |          | 40.5 dB (essentially unmodified) |
 
 Human vocal sounds largely pass, because the model is trained to keep voices. Only speaker-specific

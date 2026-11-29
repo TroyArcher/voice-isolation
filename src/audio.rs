@@ -176,7 +176,8 @@ fn run(
     });
     repaint();
 
-    let mut raw: VecDeque<u8> = VecDeque::with_capacity(SAMPLE_RATE * 4);
+    let mut pkt = vec![0u8; capture.get_buffer_size()? as usize * 4];
+    let mut pending: Vec<f32> = Vec::with_capacity(SAMPLE_RATE);
     let mut out: VecDeque<f32> = VecDeque::with_capacity(SAMPLE_RATE);
     let mut hop = [0f32; HOP];
     let mut bytes: Vec<u8> = Vec::with_capacity(render_size * 4);
@@ -206,19 +207,36 @@ fn run(
         }
         was_enabled = enabled_now;
 
-        if let Err(e) = capture_client.read_from_device_to_deque(&mut raw) {
+        let mut read_err = None;
+        loop {
+            match capture_client.get_next_packet_size() {
+                Ok(Some(n)) if n > 0 => {}
+                Ok(_) => break,
+                Err(e) => {
+                    read_err = Some(e);
+                    break;
+                }
+            }
+            match capture_client.read_from_device(&mut pkt) {
+                Ok((n, _)) => pending.extend(pkt[..n as usize * 4].chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap()))),
+                Err(e) => {
+                    read_err = Some(e);
+                    break;
+                }
+            }
+        }
+        if let Some(e) = read_err {
             break Err(e).context("Capture failed");
         }
 
         let mut peak_in = 0f32;
         let mut peak_out = 0f32;
         let mut failed = None;
-        while raw.len() >= HOP * 4 {
-            for s in hop.iter_mut() {
-                let b = [raw.pop_front().unwrap(), raw.pop_front().unwrap(), raw.pop_front().unwrap(), raw.pop_front().unwrap()];
-                *s = f32::from_le_bytes(b);
-                peak_in = peak_in.max(s.abs());
-            }
+        let mut pos = 0;
+        while pending.len() - pos >= HOP {
+            hop.copy_from_slice(&pending[pos..pos + HOP]);
+            pos += HOP;
+            peak_in = hop.iter().fold(peak_in, |m, s| m.max(s.abs()));
             if enabled_now {
                 let t = Instant::now();
                 if let Err(e) = dn.process(&mut hop) {
@@ -228,11 +246,10 @@ fn run(
                 let us = t.elapsed().as_secs_f32() * 1e6;
                 shared.infer_us.set(shared.infer_us.get() * 0.95 + us * 0.05);
             }
-            for &s in &hop {
-                peak_out = peak_out.max(s.abs());
-            }
+            peak_out = hop.iter().fold(peak_out, |m, s| m.max(s.abs()));
             out.extend(hop);
         }
+        pending.drain(..pos);
         if let Some(e) = failed {
             break Err(e).context("Inference failed");
         }
