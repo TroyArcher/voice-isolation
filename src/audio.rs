@@ -1,0 +1,311 @@
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, anyhow};
+use wasapi::{
+    AudioClientProperties, Device, DeviceEnumerator, Direction, SampleType, StreamCategory,
+    StreamMode, WaveFormat,
+};
+
+use crate::config::Settings;
+use crate::engine::{Backend, Denoiser, HOP, SAMPLE_RATE};
+
+pub const CABLE: &str = "VB-Audio Virtual Cable";
+pub const CABLE_CAPTURE: &str = "CABLE Output";
+
+#[derive(Default)]
+pub struct Shared {
+    pub settings: Mutex<Settings>,
+    pub generation: AtomicU64,
+    pub quit: AtomicBool,
+    pub enabled: AtomicBool,
+    pub status: Mutex<Status>,
+    pub level_in: AtomicF32,
+    pub level_out: AtomicF32,
+    pub infer_us: AtomicF32,
+}
+
+#[derive(Default, Clone)]
+pub struct Status {
+    pub running: bool,
+    pub message: String,
+    pub device: &'static str,
+    pub note: String,
+}
+
+#[derive(Default)]
+pub struct AtomicF32(AtomicU32);
+impl AtomicF32 {
+    pub fn get(&self) -> f32 {
+        f32::from_bits(self.0.load(Relaxed))
+    }
+    pub fn set(&self, v: f32) {
+        self.0.store(v.to_bits(), Relaxed)
+    }
+}
+
+impl Shared {
+    pub fn update(&self, f: impl FnOnce(&mut Settings)) {
+        let mut s = self.settings.lock().unwrap();
+        f(&mut s);
+        s.save();
+        self.generation.fetch_add(1, Relaxed);
+    }
+    pub fn update_quiet(&self, f: impl FnOnce(&mut Settings)) {
+        let mut s = self.settings.lock().unwrap();
+        f(&mut s);
+        s.save();
+    }
+    fn set_status(&self, f: impl FnOnce(&mut Status)) {
+        f(&mut self.status.lock().unwrap());
+    }
+}
+
+pub fn spawn(shared: Arc<Shared>, repaint: impl Fn() + Send + 'static) -> thread::JoinHandle<()> {
+    thread::Builder::new()
+        .name("audio".into())
+        .spawn(move || {
+            let _ = wasapi::initialize_mta();
+            boost_thread();
+            let mut denoiser: Option<(Backend, Denoiser)> = None;
+            while !shared.quit.load(Relaxed) {
+                let settings = shared.settings.lock().unwrap().clone();
+                let generation = shared.generation.load(Relaxed);
+
+                if denoiser.as_ref().map(|d| d.0) != Some(settings.backend) {
+                    shared.set_status(|s| {
+                        s.running = false;
+                        s.message = "Loading model…".into();
+                    });
+                    repaint();
+                    match Denoiser::new(settings.backend) {
+                        Ok(d) => {
+                            shared.set_status(|s| {
+                                s.device = d.device;
+                                s.note = d.note.clone();
+                            });
+                            denoiser = Some((settings.backend, d));
+                        }
+                        Err(e) => {
+                            shared.set_status(|s| s.message = format!("Model failed: {e:#}"));
+                            repaint();
+                            thread::sleep(Duration::from_secs(2));
+                            continue;
+                        }
+                    }
+                }
+                let dn = &mut denoiser.as_mut().unwrap().1;
+                dn.reset();
+
+                if let Err(e) = run(&shared, &settings, generation, dn, &repaint) {
+                    shared.set_status(|s| {
+                        s.running = false;
+                        s.message = format!("{e:#}");
+                    });
+                    shared.level_in.set(0.0);
+                    shared.level_out.set(0.0);
+                    repaint();
+                    let until = Instant::now() + Duration::from_secs(2);
+                    while Instant::now() < until
+                        && shared.generation.load(Relaxed) == generation
+                        && !shared.quit.load(Relaxed)
+                    {
+                        thread::sleep(Duration::from_millis(50));
+                    }
+                }
+            }
+        })
+        .expect("spawn audio thread")
+}
+
+fn run(
+    shared: &Shared,
+    settings: &Settings,
+    generation: u64,
+    dn: &mut Denoiser,
+    repaint: &dyn Fn(),
+) -> Result<()> {
+    let enumerator = DeviceEnumerator::new()?;
+    let mic = find_input(&enumerator, settings.input_device.as_deref())?;
+    let cable = find_cable(&enumerator)?;
+    let mic_name = mic.get_friendlyname().unwrap_or_default();
+
+    let format = WaveFormat::new(32, 32, SampleType::Float, SAMPLE_RATE, 1, None);
+    // Category Other + ducking opt-out: Windows must never treat us as call audio and duck other apps.
+    let props = || AudioClientProperties::new().set_category(StreamCategory::Other);
+
+    let mut capture = mic.get_iaudioclient()?;
+    let _ = capture.set_properties(props());
+    let (_, min_period) = capture.get_device_period()?;
+    capture.initialize_client(
+        &format,
+        Direction::Capture,
+        StreamMode::EventsShared { autoconvert: true, buffer_duration_hns: min_period.max(100_000) },
+        None,
+    )?;
+    let event = capture.set_get_eventhandle()?;
+    let capture_client = capture.get_audiocaptureclient()?;
+
+    let mut render = cable.get_iaudioclient()?;
+    let _ = render.set_properties(props());
+    render.initialize_client(
+        &format,
+        Direction::Render,
+        StreamMode::PollingShared { autoconvert: true, buffer_duration_hns: 1_000_000 },
+        None,
+    )?;
+    let render_client = render.get_audiorenderclient()?;
+    let render_size = render.get_buffer_size()? as usize;
+
+    for session in [capture.get_audiosessioncontrol(), render.get_audiosessioncontrol()].into_iter().flatten() {
+        let _ = session.set_ducking_preference(true);
+        let _ = session.set_display_name("Voice Isolation");
+    }
+
+    let silence = vec![0u8; HOP * 4];
+    render_client.write_to_device(&silence, None)?;
+    render.start_stream()?;
+    capture.start_stream()?;
+
+    shared.set_status(|s| {
+        s.running = true;
+        s.message = mic_name;
+    });
+    repaint();
+
+    let mut raw: VecDeque<u8> = VecDeque::with_capacity(SAMPLE_RATE * 4);
+    let mut out: VecDeque<f32> = VecDeque::with_capacity(SAMPLE_RATE);
+    let mut hop = [0f32; HOP];
+    let mut bytes: Vec<u8> = Vec::with_capacity(render_size * 4);
+    let mut was_enabled = shared.enabled.load(Relaxed);
+
+    let result = loop {
+        if shared.quit.load(Relaxed) || shared.generation.load(Relaxed) != generation {
+            break Ok(());
+        }
+        if event.wait_for_event(1000).is_err() {
+            break Err(anyhow!("Microphone stopped responding"));
+        }
+        let enabled_now = shared.enabled.load(Relaxed);
+        if enabled_now && !was_enabled {
+            dn.reset();
+        }
+        was_enabled = enabled_now;
+
+        if let Err(e) = capture_client.read_from_device_to_deque(&mut raw) {
+            break Err(e).context("Capture failed");
+        }
+
+        let mut peak_in = 0f32;
+        let mut peak_out = 0f32;
+        let mut failed = None;
+        while raw.len() >= HOP * 4 {
+            for s in hop.iter_mut() {
+                let b = [raw.pop_front().unwrap(), raw.pop_front().unwrap(), raw.pop_front().unwrap(), raw.pop_front().unwrap()];
+                *s = f32::from_le_bytes(b);
+                peak_in = peak_in.max(s.abs());
+            }
+            if enabled_now {
+                let t = Instant::now();
+                if let Err(e) = dn.process(&mut hop) {
+                    failed = Some(e);
+                    break;
+                }
+                let us = t.elapsed().as_secs_f32() * 1e6;
+                shared.infer_us.set(shared.infer_us.get() * 0.95 + us * 0.05);
+            }
+            for &s in &hop {
+                peak_out = peak_out.max(s.abs());
+            }
+            out.extend(hop);
+        }
+        if let Some(e) = failed {
+            break Err(e).context("Inference failed");
+        }
+        shared.level_in.set(peak_in.max(shared.level_in.get() * 0.8));
+        shared.level_out.set(peak_out.max(shared.level_out.get() * 0.8));
+
+        // Keep the cable queue at ~1-3 hops to absorb clock drift between devices.
+        let padding = render.get_current_padding()? as usize;
+        let space = render_size - padding;
+        let queued = padding + out.len();
+        if queued > HOP * 3 {
+            let drop = (queued - HOP * 2).min(out.len());
+            out.drain(..drop);
+        }
+        let n = out.len().min(space);
+        bytes.clear();
+        for s in out.drain(..n) {
+            bytes.extend_from_slice(&s.to_le_bytes());
+        }
+        if padding + n < HOP / 2 && space - n >= HOP / 2 {
+            bytes.resize(bytes.len() + HOP / 2 * 4, 0);
+        }
+        if !bytes.is_empty() {
+            render_client.write_to_device(&bytes, None)?;
+        }
+    };
+
+    let _ = capture.stop_stream();
+    let _ = render.stop_stream();
+    shared.set_status(|s| s.running = false);
+    result
+}
+
+pub fn list_inputs() -> Vec<(String, String)> {
+    let mut v = Vec::new();
+    if let Ok(e) = DeviceEnumerator::new() {
+        if let Ok(coll) = e.get_device_collection(Direction::Capture) {
+            for d in coll.into_iter().flatten() {
+                if let (Ok(id), Ok(name)) = (d.get_id(), d.get_friendlyname()) {
+                    if !name.contains(CABLE) {
+                        v.push((id, name));
+                    }
+                }
+            }
+        }
+    }
+    v
+}
+
+fn find_input(e: &DeviceEnumerator, id: Option<&str>) -> Result<Device> {
+    if let Some(id) = id {
+        if let Ok(d) = e.get_device(id) {
+            return Ok(d);
+        }
+    }
+    let default = e.get_default_device(Direction::Capture)?;
+    if !is_virtual(&default.get_friendlyname().unwrap_or_default()) {
+        return Ok(default);
+    }
+    let real = list_inputs().into_iter().find(|d| !is_virtual(&d.1));
+    let (id, _) = real.ok_or_else(|| anyhow!("No microphone found"))?;
+    Ok(e.get_device(&id)?)
+}
+
+fn is_virtual(name: &str) -> bool {
+    [CABLE, "RTX Voice", "NVIDIA Broadcast", "Krisp"].iter().any(|v| name.contains(v))
+}
+
+fn find_cable(e: &DeviceEnumerator) -> Result<Device> {
+    let coll = e.get_device_collection(Direction::Render)?;
+    for d in coll.into_iter().flatten() {
+        let name = d.get_friendlyname().unwrap_or_default();
+        if name.contains(CABLE) && !name.contains("16 Ch") {
+            return Ok(d);
+        }
+    }
+    Err(anyhow!("VB-CABLE not found. Install it from vb-audio.com/Cable, then reopen"))
+}
+
+fn boost_thread() {
+    use windows::Win32::System::Threading::AvSetMmThreadCharacteristicsW;
+    use windows::core::w;
+    let mut idx = 0u32;
+    unsafe {
+        let _ = AvSetMmThreadCharacteristicsW(w!("Pro Audio"), &mut idx);
+    }
+}
