@@ -43,6 +43,12 @@ impl Settings {
     }
 }
 
+pub fn remove_all() {
+    if let Some(p) = path() {
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
+    }
+}
+
 const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 const RUN_VALUE: PCWSTR = w!("VoiceIsolation");
 const AUDIO_KEY: PCWSTR = w!("Software\\Microsoft\\Multimedia\\Audio");

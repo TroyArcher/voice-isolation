@@ -1,9 +1,11 @@
 #![windows_subsystem = "windows"]
 
 mod audio;
+mod cable;
 mod config;
 mod engine;
 mod ui;
+mod update;
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
@@ -17,6 +19,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::w;
 
 fn main() -> eframe::Result {
+    let mut first_run = false;
+    velopack::VelopackApp::build()
+        .on_first_run(|_| first_run = true)
+        .on_before_uninstall_fast_callback(|_| {
+            config::set_autostart(false);
+            config::remove_all();
+        })
+        .run();
     let args: Vec<String> = std::env::args().collect();
     if let [_, flag, input, output] = args.as_slice() {
         if flag == "--process" {
@@ -35,6 +45,13 @@ fn main() -> eframe::Result {
     *shared.settings.lock().unwrap() = settings;
 
     audio::spawn(shared.clone(), ui::repaint);
+    update::spawn(shared.clone());
+    if first_run {
+        config::set_autostart(true);
+        if !audio::cable_present() {
+            ui::install_cable(shared.clone());
+        }
+    }
     let _tray = ui::tray(shared.clone(), unsafe { GetCurrentThreadId() });
     if !minimized {
         ui::run(shared.clone());

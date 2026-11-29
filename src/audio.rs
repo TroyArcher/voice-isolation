@@ -26,6 +26,9 @@ pub struct Shared {
     pub level_in: AtomicF32,
     pub level_out: AtomicF32,
     pub infer_us: AtomicF32,
+    pub cable_missing: AtomicBool,
+    pub cable_installing: AtomicBool,
+    pub update: Mutex<Option<velopack::VelopackAsset>>,
 }
 
 #[derive(Default, Clone)]
@@ -130,7 +133,9 @@ fn run(
 ) -> Result<()> {
     let enumerator = DeviceEnumerator::new()?;
     let mic = find_input(&enumerator, settings.input_device.as_deref())?;
-    let cable = find_cable(&enumerator)?;
+    let cable = find_cable(&enumerator);
+    shared.cable_missing.store(cable.is_err(), Relaxed);
+    let cable = cable?;
     let mic_name = mic.get_friendlyname().unwrap_or_default();
 
     let format = WaveFormat::new(32, 32, SampleType::Float, SAMPLE_RATE, 1, None);
@@ -314,6 +319,10 @@ fn stretch(out: &mut VecDeque<f32>, delta: i32) {
     }
 }
 
+pub fn cable_present() -> bool {
+    DeviceEnumerator::new().is_ok_and(|e| find_cable(&e).is_ok())
+}
+
 pub fn list_inputs() -> Vec<(String, String)> {
     let mut v = Vec::new();
     if let Ok(e) = DeviceEnumerator::new() {
@@ -357,7 +366,7 @@ fn find_cable(e: &DeviceEnumerator) -> Result<Device> {
             return Ok(d);
         }
     }
-    Err(anyhow!("VB-CABLE not found. Install it from vb-audio.com/Cable, then reopen"))
+    Err(anyhow!("VB-CABLE is not installed"))
 }
 
 fn boost_thread() {

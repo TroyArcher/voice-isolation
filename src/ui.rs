@@ -105,6 +105,20 @@ pub fn run(shared: Arc<Shared>) {
     *CTX.lock().unwrap() = None;
 }
 
+pub fn install_cable(shared: Arc<Shared>) {
+    if shared.cable_installing.swap(true, Relaxed) {
+        return;
+    }
+    std::thread::spawn(move || {
+        if let Err(e) = crate::cable::install() {
+            shared.status.lock().unwrap().message = format!("{e:#}");
+        }
+        std::thread::sleep(Duration::from_secs(20));
+        shared.cable_installing.store(false, Relaxed);
+        repaint();
+    });
+}
+
 struct App {
     shared: Arc<Shared>,
     inputs: Vec<(String, String)>,
@@ -174,6 +188,19 @@ impl eframe::App for App {
             if !status.note.is_empty() {
                 ui.label(RichText::new(&status.note).small().weak());
             }
+            if sh.cable_missing.load(Relaxed) {
+                let busy = sh.cable_installing.load(Relaxed);
+                let text = if busy { "Installing VB-CABLE…" } else { "Install VB-CABLE (required, one time)" };
+                if ui.add_enabled(!busy, egui::Button::new(text)).clicked() {
+                    install_cable(sh.clone());
+                }
+            }
+            let update = sh.update.lock().unwrap().clone();
+            if let Some(asset) = update {
+                if ui.button(format!("Update to v{} and restart", asset.Version)).clicked() {
+                    crate::update::apply_and_restart(&sh, &asset);
+                }
+            }
 
             ui.separator();
             ui.horizontal(|ui| {
@@ -199,9 +226,12 @@ impl eframe::App for App {
                 config::set_ducking_disabled(self.no_ducking);
             }
             ui.label(
-                RichText::new(format!("In your call app, pick the microphone \"{CABLE_CAPTURE}\"."))
-                    .small()
-                    .weak(),
+                RichText::new(format!(
+                    "In your call app, pick the microphone \"{CABLE_CAPTURE}\".  v{}",
+                    env!("CARGO_PKG_VERSION")
+                ))
+                .small()
+                .weak(),
             );
         });
 

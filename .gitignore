@@ -1,2 +1,3 @@
 /target
 scripts/.eval-cache
+scripts/__pycache__
