@@ -8,7 +8,13 @@ mod ui;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 
-use eframe::egui;
+use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, HANDLE, WAIT_OBJECT_0};
+use windows::Win32::System::Threading::{CreateEventW, CreateMutexW, GetCurrentThreadId, INFINITE, SetEvent};
+use windows::Win32::UI::WindowsAndMessaging::{
+    DispatchMessageW, FindWindowW, MSG, MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW, QS_ALLINPUT,
+    SW_RESTORE, SetForegroundWindow, ShowWindow, TranslateMessage,
+};
+use windows::core::w;
 
 fn main() -> eframe::Result {
     let args: Vec<String> = std::env::args().collect();
@@ -21,34 +27,41 @@ fn main() -> eframe::Result {
             return Ok(());
         }
     }
-    if !single_instance() {
-        return Ok(());
-    }
+    let Some(show_event) = single_instance() else { return Ok(()) };
     let minimized = args.iter().any(|a| a == "--minimized");
     let settings = config::Settings::load();
     let shared = Arc::new(audio::Shared::default());
     shared.enabled.store(settings.enabled, Relaxed);
     *shared.settings.lock().unwrap() = settings;
 
-    let (rgba, size) = ui::icon_rgba(64);
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("Voice Isolation")
-            .with_inner_size([340.0, 360.0])
-            .with_resizable(false)
-            .with_maximize_button(false)
-            .with_icon(egui::IconData { rgba, width: size, height: size }),
-        ..Default::default()
-    };
-    eframe::run_native(
-        "Voice Isolation",
-        options,
-        Box::new(move |cc| {
-            let ctx = cc.egui_ctx.clone();
-            audio::spawn(shared.clone(), move || ctx.request_repaint());
-            Ok(Box::new(ui::App::new(cc, shared, minimized)))
-        }),
-    )
+    audio::spawn(shared.clone(), ui::repaint);
+    let _tray = ui::tray(shared.clone(), unsafe { GetCurrentThreadId() });
+    if !minimized {
+        ui::run(shared.clone());
+    }
+    loop {
+        wait_for_show(show_event);
+        ui::run(shared.clone());
+    }
+}
+
+fn wait_for_show(event: HANDLE) {
+    let mut msg = MSG::default();
+    loop {
+        let r = unsafe { MsgWaitForMultipleObjects(Some(&[event]), false, INFINITE, QS_ALLINPUT) };
+        if r == WAIT_OBJECT_0 {
+            return;
+        }
+        while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+            if msg.message == ui::WM_SHOW {
+                return;
+            }
+            unsafe {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+    }
 }
 
 fn process_file(input: &str, output: &str) -> anyhow::Result<()> {
@@ -80,20 +93,23 @@ fn process_file(input: &str, output: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn single_instance() -> bool {
-    use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
-    use windows::Win32::System::Threading::CreateMutexW;
-    use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, SW_SHOW, SetForegroundWindow, ShowWindow};
-    use windows::core::w;
+fn single_instance() -> Option<HANDLE> {
     unsafe {
         let _ = CreateMutexW(None, false, w!("VoiceIsolation.SingleInstance"));
-        if GetLastError() != ERROR_ALREADY_EXISTS {
-            return true;
+        let first = GetLastError() != ERROR_ALREADY_EXISTS;
+        let event = CreateEventW(None, false, false, w!("VoiceIsolation.Show")).ok()?;
+        if first {
+            return Some(event);
         }
-        if let Ok(h) = FindWindowW(None, w!("Voice Isolation")) {
-            let _ = ShowWindow(h, SW_SHOW);
-            let _ = SetForegroundWindow(h);
+        match FindWindowW(None, w!("Voice Isolation")) {
+            Ok(h) if !h.is_invalid() => {
+                let _ = ShowWindow(h, SW_RESTORE);
+                let _ = SetForegroundWindow(h);
+            }
+            _ => {
+                let _ = SetEvent(event);
+            }
         }
+        None
     }
-    false
 }

@@ -1,13 +1,14 @@
-use std::sync::Arc;
+use std::sync::atomic::AtomicIsize;
 use std::sync::atomic::Ordering::Relaxed;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use eframe::egui::{self, Color32, RichText, vec2};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{MouseButton, TrayIcon, TrayIconBuilder, TrayIconEvent};
-use windows::Win32::Foundation::HWND;
-use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_SHOW, SetForegroundWindow, ShowWindow};
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, SW_RESTORE, SetForegroundWindow, ShowWindow, WM_APP};
 
 use crate::audio::{CABLE_CAPTURE, Shared};
 use crate::config;
@@ -15,87 +16,105 @@ use crate::engine::{Backend, HOP_BUDGET_US};
 
 const ACCENT: Color32 = Color32::from_rgb(118, 185, 0);
 
-pub struct App {
+static HWND_OPEN: AtomicIsize = AtomicIsize::new(0);
+static CTX: Mutex<Option<egui::Context>> = Mutex::new(None);
+pub const WM_SHOW: u32 = WM_APP + 1;
+
+pub fn repaint() {
+    if let Some(c) = CTX.lock().unwrap().as_ref() {
+        c.request_repaint();
+    }
+}
+
+pub fn tray(shared: Arc<Shared>, main_thread: u32) -> TrayIcon {
+    let show = MenuItem::with_id("show", "Open", true, None);
+    let toggle = MenuItem::with_id("toggle", "Toggle noise removal", true, None);
+    let quit = MenuItem::with_id("quit", "Quit", true, None);
+    let menu = Menu::new();
+    let _ = menu.append_items(&[&show, &toggle, &PredefinedMenuItem::separator(), &quit]);
+    let (rgba, size) = icon_rgba(32);
+    let tray = TrayIconBuilder::new()
+        .with_menu(Box::new(menu))
+        .with_menu_on_left_click(false)
+        .with_tooltip("Voice Isolation")
+        .with_icon(tray_icon::Icon::from_rgba(rgba, size, size).unwrap())
+        .build()
+        .expect("tray icon");
+    let open = move || {
+        let h = HWND_OPEN.load(Relaxed);
+        if h != 0 {
+            show_window(h);
+        } else {
+            unsafe {
+                let _ = PostThreadMessageW(main_thread, WM_SHOW, WPARAM(0), LPARAM(0));
+            }
+        }
+    };
+    TrayIconEvent::set_event_handler(Some(move |e| {
+        if let TrayIconEvent::Click { button: MouseButton::Left, .. } = e {
+            open();
+        }
+    }));
+    MenuEvent::set_event_handler(Some(Arc::new(move |e: MenuEvent| match e.id.0.as_str() {
+        "show" => open(),
+        "toggle" => {
+            let on = !shared.enabled.load(Relaxed);
+            shared.enabled.store(on, Relaxed);
+            shared.update_quiet(|s| s.enabled = on);
+            repaint();
+        }
+        "quit" => {
+            shared.quit.store(true, Relaxed);
+            std::thread::sleep(Duration::from_millis(100));
+            std::process::exit(0);
+        }
+        _ => {}
+    })));
+    tray
+}
+
+/// Runs the window until it is closed; the GL context and UI memory are freed on return.
+pub fn run(shared: Arc<Shared>) {
+    let (rgba, size) = icon_rgba(64);
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("Voice Isolation")
+            .with_inner_size([340.0, 360.0])
+            .with_resizable(false)
+            .with_maximize_button(false)
+            .with_icon(egui::IconData { rgba, width: size, height: size }),
+        ..Default::default()
+    };
+    let _ = eframe::run_native(
+        "Voice Isolation",
+        options,
+        Box::new(move |cc| {
+            if let Ok(RawWindowHandle::Win32(h)) = cc.window_handle().map(|h| h.as_raw()) {
+                HWND_OPEN.store(h.hwnd.get(), Relaxed);
+            }
+            *CTX.lock().unwrap() = Some(cc.egui_ctx.clone());
+            Ok(Box::new(App {
+                shared,
+                inputs: crate::audio::list_inputs(),
+                autostart: config::autostart(),
+                no_ducking: config::ducking_disabled(),
+            }))
+        }),
+    );
+    HWND_OPEN.store(0, Relaxed);
+    *CTX.lock().unwrap() = None;
+}
+
+struct App {
     shared: Arc<Shared>,
-    hwnd: isize,
     inputs: Vec<(String, String)>,
     autostart: bool,
     no_ducking: bool,
-    _tray: TrayIcon,
-}
-
-impl App {
-    pub fn new(cc: &eframe::CreationContext, shared: Arc<Shared>, minimized: bool) -> Self {
-        let hwnd = match cc.window_handle().map(|h| h.as_raw()) {
-            Ok(RawWindowHandle::Win32(h)) => h.hwnd.get(),
-            _ => 0,
-        };
-
-        let toggle = MenuItem::with_id("toggle", "Toggle noise removal", true, None);
-        let show = MenuItem::with_id("show", "Open", true, None);
-        let quit = MenuItem::with_id("quit", "Quit", true, None);
-        let menu = Menu::new();
-        let _ = menu.append_items(&[&show, &toggle, &PredefinedMenuItem::separator(), &quit]);
-        let (rgba, size) = icon_rgba(32);
-        let tray = TrayIconBuilder::new()
-            .with_menu(Box::new(menu))
-            .with_menu_on_left_click(false)
-            .with_tooltip("Voice Isolation")
-            .with_icon(tray_icon::Icon::from_rgba(rgba, size, size).unwrap())
-            .build()
-            .expect("tray icon");
-
-        let ctx = cc.egui_ctx.clone();
-        TrayIconEvent::set_event_handler(Some(move |e| {
-            if let TrayIconEvent::Click { button: MouseButton::Left, .. } = e {
-                show_window(hwnd, true);
-                ctx.request_repaint();
-            }
-        }));
-        let ctx = cc.egui_ctx.clone();
-        let sh = shared.clone();
-        MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |e: MenuEvent| match e.id.0.as_str() {
-            "show" => {
-                show_window(hwnd, true);
-                ctx.request_repaint();
-            }
-            "toggle" => {
-                let on = !sh.enabled.load(Relaxed);
-                sh.enabled.store(on, Relaxed);
-                sh.update_quiet(|s| s.enabled = on);
-                ctx.request_repaint();
-            }
-            "quit" => {
-                sh.quit.store(true, Relaxed);
-                std::thread::sleep(Duration::from_millis(100));
-                std::process::exit(0);
-            }
-            _ => {}
-        })));
-
-        if minimized {
-            show_window(hwnd, false);
-        }
-
-        Self {
-            shared,
-            hwnd,
-            inputs: crate::audio::list_inputs(),
-            autostart: config::autostart(),
-            no_ducking: config::ducking_disabled(),
-            _tray: tray,
-        }
-    }
 }
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        if ctx.input(|i| i.viewport().close_requested()) {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            show_window(self.hwnd, false);
-            return;
-        }
         let sh = self.shared.clone();
         let status = sh.status.lock().unwrap().clone();
         let settings = sh.settings.lock().unwrap().clone();
@@ -219,16 +238,11 @@ fn meter(ui: &mut egui::Ui, label: &str, level: f32) {
     });
 }
 
-fn show_window(hwnd: isize, show: bool) {
-    if hwnd == 0 {
-        return;
-    }
+fn show_window(hwnd: isize) {
     let h = HWND(hwnd as *mut _);
     unsafe {
-        let _ = ShowWindow(h, if show { SW_SHOW } else { SW_HIDE });
-        if show {
-            let _ = SetForegroundWindow(h);
-        }
+        let _ = ShowWindow(h, SW_RESTORE);
+        let _ = SetForegroundWindow(h);
     }
 }
 
