@@ -1,6 +1,6 @@
 [package]
 name = "voice-isolation"
-version = "0.2.2"
+version = "0.3.0"
 description = "Real-time AI microphone noise removal for Windows"
 license = "MIT"
 edition = "2024"
@@ -18,7 +18,7 @@ tray-icon = "0.27"
 ureq = "3"
 velopack = { version = "1.2.161", default-features = false }
 wasapi = "0.28"
-windows = { version = "0.62", features = ["Win32_System_Threading", "Win32_Media_Audio", "Win32_System_Registry", "Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_Security_WinTrust", "Win32_Security_Cryptography", "Win32_Devices_FunctionDiscovery", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_UI_Shell_PropertiesSystem"] }
+windows = { version = "0.62", features = ["Win32_System_Threading", "Win32_Media_Audio", "Win32_System_Registry", "Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_Security_WinTrust", "Win32_Security_Cryptography", "Win32_Security_Cryptography_Catalog", "Win32_Security_Cryptography_Sip", "Win32_Devices_FunctionDiscovery", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_UI_Shell_PropertiesSystem"] }
 windows-core = "0.62"
 zip = { version = "4", default-features = false, features = ["deflate"] }
 

@@ -6,8 +6,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
 use wasapi::{
-    AudioClientProperties, Device, DeviceEnumerator, Direction, SampleType, StreamCategory,
-    StreamMode, WaveFormat,
+    AudioClientProperties, Device, DeviceEnumerator, DeviceState, Direction, Role, SampleType,
+    StreamCategory, StreamMode, WaveFormat,
 };
 
 use crate::config::Settings;
@@ -30,6 +30,8 @@ pub struct Shared {
     pub cable_missing: AtomicBool,
     pub cable_installing: AtomicBool,
     pub update: Mutex<Option<velopack::VelopackAsset>>,
+    /// One-off message for the user (driver setup results and similar).
+    pub notice: Mutex<Option<String>>,
 }
 
 #[derive(Default, Clone)]
@@ -38,6 +40,14 @@ pub struct Status {
     pub message: String,
     pub device: &'static str,
     pub note: String,
+    pub problem: Problem,
+}
+
+#[derive(Default, Clone, Copy, PartialEq)]
+pub enum Problem {
+    #[default]
+    None,
+    MicBlocked,
 }
 
 #[derive(Default)]
@@ -63,7 +73,7 @@ impl Shared {
         f(&mut s);
         s.save();
     }
-    fn set_status(&self, f: impl FnOnce(&mut Status)) {
+    pub fn set_status(&self, f: impl FnOnce(&mut Status)) {
         f(&mut self.status.lock().unwrap());
     }
 }
@@ -105,9 +115,11 @@ pub fn spawn(shared: Arc<Shared>, repaint: impl Fn() + Send + 'static) -> thread
                 dn.reset();
 
                 if let Err(e) = run(&shared, &settings, generation, dn, &repaint) {
+                    let (message, problem) = explain(&e);
                     shared.set_status(|s| {
                         s.running = false;
-                        s.message = format!("{e:#}");
+                        s.message = message;
+                        s.problem = problem;
                     });
                     shared.level_in.set(0.0);
                     shared.level_out.set(0.0);
@@ -133,7 +145,7 @@ fn run(
     repaint: &dyn Fn(),
 ) -> Result<()> {
     let enumerator = DeviceEnumerator::new()?;
-    let mic = find_input(&enumerator, settings.input_device.as_deref())?;
+    let (mic, substitute) = find_input(shared, &enumerator, settings.input_device.as_deref())?;
     let cable = find_cable(&enumerator);
     shared.cable_missing.store(cable.is_err(), Relaxed);
     let cable = cable?;
@@ -179,7 +191,12 @@ fn run(
 
     shared.set_status(|s| {
         s.running = true;
-        s.message = mic_name;
+        s.problem = Problem::None;
+        s.message = if substitute {
+            format!("{} (your selected microphone is unplugged)", mic_name)
+        } else {
+            mic_name
+        };
     });
     repaint();
 
@@ -206,6 +223,9 @@ fn run(
         if last_poll.elapsed() > Duration::from_secs(2) {
             last_poll = Instant::now();
             if follow_default && default_id() != start_default {
+                break Ok(());
+            }
+            if substitute && settings.input_device.as_deref().is_some_and(|id| is_active(&enumerator, id)) {
                 break Ok(());
             }
             guard_speakers(shared, &enumerator, &cable_id);
@@ -246,6 +266,7 @@ fn run(
             hop.copy_from_slice(&pending[pos..pos + HOP]);
             pos += HOP;
             peak_in = hop.iter().fold(peak_in, |m, s| m.max(s.abs()));
+            let energy_in = hop.iter().map(|s| s * s).sum::<f32>() / HOP as f32;
             if enabled_now {
                 dn.set_strength(shared.strength.get());
                 let t = Instant::now();
@@ -255,7 +276,7 @@ fn run(
                 }
                 let us = t.elapsed().as_secs_f32() * 1e6;
                 shared.infer_us.set(shared.infer_us.get() * 0.95 + us * 0.05);
-                agc.process(&mut hop);
+                agc.process(&mut hop, energy_in);
             }
             peak_out = hop.iter().fold(peak_out, |m, s| m.max(s.abs()));
             out.extend(hop);
@@ -299,24 +320,31 @@ fn run(
     result
 }
 
-/// Brings speech to a steady loudness; only adapts while someone is talking.
+/// Brings speech to a steady loudness. It only adapts on frames the model kept most of
+/// (speech), never on frames it suppressed (noise), so residual noise is not pumped up.
 struct Agc {
     level: f32,
     gain: f32,
+    energy_in: f32,
+    energy_out: f32,
 }
 
 impl Default for Agc {
     fn default() -> Self {
-        Self { level: AGC_TARGET, gain: 1.0 }
+        Self { level: AGC_TARGET, gain: 1.0, energy_in: 0.0, energy_out: 0.0 }
     }
 }
 
 const AGC_TARGET: f32 = 0.1;
 
 impl Agc {
-    fn process(&mut self, hop: &mut [f32; HOP]) {
-        let rms = (hop.iter().map(|s| s * s).sum::<f32>() / HOP as f32).sqrt();
-        if rms > 0.003 {
+    fn process(&mut self, hop: &mut [f32; HOP], energy_in: f32) {
+        let energy_out = hop.iter().map(|s| s * s).sum::<f32>() / HOP as f32;
+        self.energy_in += (energy_in - self.energy_in) * 0.25;
+        self.energy_out += (energy_out - self.energy_out) * 0.25;
+        let speech = self.energy_out > 0.003 * 0.003 && self.energy_out > self.energy_in * 0.063;
+        let rms = energy_out.sqrt();
+        if speech && rms > 0.003 {
             let k = if rms > self.level { 0.3 } else { 0.02 };
             self.level += (rms - self.level) * k;
         }
@@ -397,25 +425,61 @@ pub fn list_inputs() -> Vec<(String, String)> {
     v
 }
 
-fn find_input(e: &DeviceEnumerator, id: Option<&str>) -> Result<Device> {
+/// Returns the microphone to use, and whether it stands in for an unplugged selected mic.
+fn find_input(shared: &Shared, e: &DeviceEnumerator, id: Option<&str>) -> Result<(Device, bool)> {
     if let Some(id) = id {
-        if let Ok(d) = e.get_device(id) {
-            return Ok(d);
+        if is_active(e, id) {
+            return Ok((e.get_device(id)?, false));
         }
     }
+    let usable = |d: &Device| d.get_friendlyname().is_ok_and(|n| !is_virtual(&n) && !is_loopback(&n));
     let default = e.get_default_device(Direction::Capture)?;
-    if !is_virtual(&default.get_friendlyname().unwrap_or_default()) {
-        return Ok(default);
-    }
-    let inputs: Vec<_> = list_inputs().into_iter().filter(|d| !is_virtual(&d.1)).collect();
-    let is_cam = |n: &str| ["webcam", "camera"].iter().any(|c| n.to_lowercase().contains(c));
-    let real = inputs.iter().find(|d| !is_cam(&d.1)).or(inputs.first()).cloned();
-    let (id, _) = real.ok_or_else(|| anyhow!("No microphone found. Plug one in to continue."))?;
-    Ok(e.get_device(&id)?)
+    let mic = if usable(&default) {
+        let did = default.get_id().ok();
+        if did.is_some() && shared.settings.lock().unwrap().last_real_mic != did {
+            shared.update_quiet(|s| s.last_real_mic = did);
+        }
+        default
+    } else if let Some(d) = e.get_default_device_for_role(Direction::Capture, Role::Communications).ok().filter(|d| usable(d)) {
+        d
+    } else if let Some(d) = shared.settings.lock().unwrap().last_real_mic.clone().filter(|id| is_active(e, id)) {
+        e.get_device(&d)?
+    } else {
+        let inputs: Vec<_> = list_inputs().into_iter().filter(|d| !is_virtual(&d.1) && !is_loopback(&d.1)).collect();
+        let is_cam = |n: &str| ["webcam", "camera"].iter().any(|c| n.to_lowercase().contains(c));
+        let best = inputs.iter().find(|d| !is_cam(&d.1)).or(inputs.first());
+        let (id, _) = best.ok_or_else(|| anyhow!("No microphone found. Plug one in to continue."))?;
+        e.get_device(id)?
+    };
+    Ok((mic, id.is_some()))
+}
+
+fn is_active(e: &DeviceEnumerator, id: &str) -> bool {
+    e.get_device(id).and_then(|d| d.get_state()).is_ok_and(|s| s == DeviceState::Active)
 }
 
 fn is_virtual(name: &str) -> bool {
     [CABLE, "Voice Isolation", "RTX Voice", "NVIDIA Broadcast", "Krisp"].iter().any(|v| name.contains(v))
+}
+
+fn is_loopback(name: &str) -> bool {
+    let n = name.to_lowercase();
+    ["stereo mix", "what u hear", "what you hear", "wave out", "loopback"].iter().any(|v| n.contains(v))
+}
+
+/// Turns Windows audio errors into something a person can act on.
+fn explain(e: &anyhow::Error) -> (String, Problem) {
+    let text = format!("{e:?}").to_lowercase();
+    let has = |codes: &[&str]| codes.iter().any(|c| text.contains(c));
+    if has(&["0x80070005", "-2147024891"]) {
+        ("Windows is blocking microphone access for desktop apps".into(), Problem::MicBlocked)
+    } else if has(&["0x8889000a", "-2004287478"]) {
+        ("Another app is using your microphone exclusively. Close it or turn off exclusive mode.".into(), Problem::None)
+    } else if has(&["0x88890004", "-2004287484"]) {
+        ("Microphone disconnected. Reconnecting…".into(), Problem::None)
+    } else {
+        (format!("{e:#}"), Problem::None)
+    }
 }
 
 fn find_cable(e: &DeviceEnumerator) -> Result<Device> {

@@ -5,12 +5,17 @@ use std::time::Duration;
 
 use eframe::egui::{self, Color32, RichText, vec2};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
-use tray_icon::{MouseButton, TrayIcon, TrayIconBuilder, TrayIconEvent};
+use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+use tray_icon::{MouseButton, TrayIconBuilder, TrayIconEvent};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, SW_RESTORE, SetForegroundWindow, ShowWindow, WM_APP};
+use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::WindowsAndMessaging::{
+    DispatchMessageW, MSG, MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW, PostThreadMessageW, QS_ALLINPUT,
+    SW_RESTORE, SW_SHOWNORMAL, SetForegroundWindow, ShowWindow, TranslateMessage, WM_APP,
+};
+use windows::core::{PCWSTR, w};
 
-use crate::audio::{CABLE_CAPTURE, Shared};
+use crate::audio::{CABLE_CAPTURE, Problem, Shared};
 use crate::config;
 use crate::engine::{Backend, HOP_BUDGET_US};
 
@@ -26,56 +31,121 @@ pub fn repaint() {
     }
 }
 
-pub fn tray(shared: Arc<Shared>, main_thread: u32) -> TrayIcon {
-    let show = MenuItem::with_id("show", "Open Voice Isolation", true, None);
-    let toggle = MenuItem::with_id("toggle", "Pause or resume noise removal", true, None);
-    let quit = MenuItem::with_id("quit", "Quit", true, None);
-    let menu = Menu::new();
-    let _ = menu.append_items(&[&show, &toggle, &PredefinedMenuItem::separator(), &quit]);
-    let (rgba, size) = icon_rgba(32);
-    let tray = TrayIconBuilder::new()
-        .with_menu(Box::new(menu))
-        .with_menu_on_left_click(false)
-        .with_tooltip("Voice Isolation")
-        .with_icon(tray_icon::Icon::from_rgba(rgba, size, size).unwrap())
-        .build()
-        .expect("tray icon");
-    let open = move || {
-        let h = HWND_OPEN.load(Relaxed);
-        if h != 0 {
-            show_window(h);
-        } else {
+pub fn open_window(main_thread: u32) {
+    let h = HWND_OPEN.load(Relaxed);
+    if h != 0 {
+        show_window(h);
+    } else {
+        unsafe {
+            let _ = PostThreadMessageW(main_thread, WM_SHOW, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum TrayState {
+    Starting,
+    On,
+    Paused,
+    Problem,
+}
+
+impl TrayState {
+    fn color(self) -> [u8; 3] {
+        match self {
+            TrayState::Starting => [140, 140, 140],
+            TrayState::On => [118, 185, 0],
+            TrayState::Paused => [215, 160, 30],
+            TrayState::Problem => [215, 70, 55],
+        }
+    }
+}
+
+/// The tray lives on its own thread with its own message loop, so it stays current
+/// whether or not the window exists.
+pub fn spawn_tray(shared: Arc<Shared>, main_thread: u32) {
+    std::thread::spawn(move || {
+        let show = MenuItem::with_id("show", "Open Voice Isolation", true, None);
+        let toggle = CheckMenuItem::with_id("toggle", "Noise removal", true, true, None);
+        let quit = MenuItem::with_id("quit", "Quit", true, None);
+        let menu = Menu::new();
+        let _ = menu.append_items(&[&show, &toggle, &PredefinedMenuItem::separator(), &quit]);
+        let icon = |state: TrayState| {
+            let (rgba, size) = icon_rgba(32, state.color());
+            tray_icon::Icon::from_rgba(rgba, size, size).unwrap()
+        };
+        let Ok(tray) = TrayIconBuilder::new()
+            .with_menu(Box::new(menu))
+            .with_menu_on_left_click(false)
+            .with_tooltip("Voice Isolation")
+            .with_icon(icon(TrayState::Starting))
+            .build()
+        else {
+            return;
+        };
+        TrayIconEvent::set_event_handler(Some(move |e| {
+            if let TrayIconEvent::Click { button: MouseButton::Left, .. } = e {
+                open_window(main_thread);
+            }
+        }));
+        let sh = shared.clone();
+        MenuEvent::set_event_handler(Some(Arc::new(move |e: MenuEvent| match e.id.0.as_str() {
+            "show" => open_window(main_thread),
+            "toggle" => {
+                let on = !sh.enabled.load(Relaxed);
+                sh.enabled.store(on, Relaxed);
+                sh.update_quiet(|s| s.enabled = on);
+                repaint();
+            }
+            "quit" => {
+                sh.quit.store(true, Relaxed);
+                std::thread::sleep(Duration::from_millis(100));
+                std::process::exit(0);
+            }
+            _ => {}
+        })));
+
+        let mut shown: Option<(TrayState, String)> = None;
+        let mut msg = MSG::default();
+        loop {
             unsafe {
-                let _ = PostThreadMessageW(main_thread, WM_SHOW, WPARAM(0), LPARAM(0));
+                MsgWaitForMultipleObjects(None, false, 500, QS_ALLINPUT);
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+            let status = shared.status.lock().unwrap().clone();
+            let enabled = shared.enabled.load(Relaxed);
+            let state = if shared.cable_missing.load(Relaxed) || (!status.running && !status.message.starts_with("Starting")) {
+                TrayState::Problem
+            } else if !status.running {
+                TrayState::Starting
+            } else if enabled {
+                TrayState::On
+            } else {
+                TrayState::Paused
+            };
+            let text = match state {
+                TrayState::On => format!("Voice Isolation: on\n{}", status.message),
+                TrayState::Paused => "Voice Isolation: paused".to_string(),
+                TrayState::Starting => "Voice Isolation: starting".to_string(),
+                TrayState::Problem => format!("Voice Isolation: {}", status.message),
+            };
+            let text: String = text.chars().take(120).collect();
+            if shown.as_ref() != Some(&(state, text.clone())) {
+                let _ = tray.set_icon(Some(icon(state)));
+                let _ = tray.set_tooltip(Some(&text));
+                toggle.set_checked(enabled);
+                shown = Some((state, text));
             }
         }
-    };
-    TrayIconEvent::set_event_handler(Some(move |e| {
-        if let TrayIconEvent::Click { button: MouseButton::Left, .. } = e {
-            open();
-        }
-    }));
-    MenuEvent::set_event_handler(Some(Arc::new(move |e: MenuEvent| match e.id.0.as_str() {
-        "show" => open(),
-        "toggle" => {
-            let on = !shared.enabled.load(Relaxed);
-            shared.enabled.store(on, Relaxed);
-            shared.update_quiet(|s| s.enabled = on);
-            repaint();
-        }
-        "quit" => {
-            shared.quit.store(true, Relaxed);
-            std::thread::sleep(Duration::from_millis(100));
-            std::process::exit(0);
-        }
-        _ => {}
-    })));
-    tray
+    });
 }
 
 /// Runs the window until it is closed; the GL context and UI memory are freed on return.
 pub fn run(shared: Arc<Shared>) {
-    let (rgba, size) = icon_rgba(64);
+    let (rgba, size) = icon_rgba(64, [118, 185, 0]);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Voice Isolation")
@@ -111,10 +181,8 @@ pub fn install_cable(shared: Arc<Shared>) {
         return;
     }
     std::thread::spawn(move || {
-        if let Err(e) = crate::cable::install() {
-            shared.status.lock().unwrap().message = format!("{e:#}");
-        }
-        std::thread::sleep(Duration::from_secs(20));
+        let message = crate::cable::install().unwrap_or_else(|e| format!("{e:#}"));
+        *shared.notice.lock().unwrap() = Some(message);
         shared.cable_installing.store(false, Relaxed);
         repaint();
     });
@@ -153,6 +221,9 @@ impl eframe::App for App {
                 .as_ref()
                 .and_then(|id| self.inputs.iter().find(|d| &d.0 == id))
                 .map(|d| d.1.clone())
+                .or_else(|| settings.input_device.as_ref().map(|_| {
+                    format!("{} (unplugged)", settings.input_name.as_deref().unwrap_or("Selected microphone"))
+                }))
                 .unwrap_or_else(|| "Windows default".into());
             ui.label("Microphone");
             let combo = egui::ComboBox::from_id_salt("mic")
@@ -165,7 +236,11 @@ impl eframe::App for App {
                         ui.selectable_value(&mut choice, Some(id.clone()), name);
                     }
                     if choice != settings.input_device {
-                        sh.update(|s| s.input_device = choice);
+                        let name = choice.as_ref().and_then(|id| self.inputs.iter().find(|d| &d.0 == id)).map(|d| d.1.clone());
+                        sh.update(|s| {
+                            s.input_device = choice;
+                            s.input_name = name;
+                        });
                     }
                 });
             if combo.response.clicked() {
@@ -212,6 +287,12 @@ impl eframe::App for App {
                     r.on_hover_text(&status.note);
                 }
             }
+            if status.problem == Problem::MicBlocked && ui.button("Open microphone privacy settings").clicked() {
+                open_url("ms-settings:privacy-microphone");
+            }
+            if let Some(notice) = sh.notice.lock().unwrap().clone() {
+                ui.label(RichText::new(notice).small());
+            }
             if sh.cable_missing.load(Relaxed) {
                 let busy = sh.cable_installing.load(Relaxed);
                 let text = if busy { "Installing audio driver…" } else { "Install the VB-CABLE audio driver" };
@@ -244,6 +325,13 @@ impl eframe::App for App {
                 .on_hover_text("Sets Windows Sound → Communications to “Do nothing”.")
                 .changed()
             {
+                if !settings.ducking_saved {
+                    let original = config::ducking_value();
+                    sh.update_quiet(|s| {
+                        s.ducking_saved = true;
+                        s.ducking_original = original;
+                    });
+                }
                 config::set_ducking_disabled(self.no_ducking);
             }
             ui.label(RichText::new(format!("In Discord, Zoom or Teams, choose “{}” as your microphone.", self.mic_name)).small());
@@ -300,7 +388,14 @@ fn show_window(hwnd: isize) {
     }
 }
 
-pub fn icon_rgba(size: u32) -> (Vec<u8>, u32) {
+fn open_url(url: &str) {
+    let w: Vec<u16> = url.encode_utf16().chain([0]).collect();
+    unsafe {
+        ShellExecuteW(None, w!("open"), PCWSTR(w.as_ptr()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
+    }
+}
+
+pub fn icon_rgba(size: u32, color: [u8; 3]) -> (Vec<u8>, u32) {
     let mut px = vec![0u8; (size * size * 4) as usize];
     let c = size as f32 / 2.0;
     for y in 0..size {
@@ -314,7 +409,7 @@ pub fn icon_rgba(size: u32) -> (Vec<u8>, u32) {
                 (dx / c - bx).abs() < 0.11 && (dy / c).abs() < h
             });
             let i = ((y * size + x) * 4) as usize;
-            let (r, g, b) = if on_bar { (255, 255, 255) } else { (118, 185, 0) };
+            let (r, g, b) = if on_bar { (255, 255, 255) } else { (color[0], color[1], color[2]) };
             px[i..i + 4].copy_from_slice(&[r, g, b, (a * 255.0) as u8]);
         }
     }

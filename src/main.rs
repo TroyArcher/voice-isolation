@@ -11,33 +11,22 @@ mod update;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 
-use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, HANDLE, WAIT_OBJECT_0};
-use windows::Win32::System::Threading::{CreateEventW, CreateMutexW, GetCurrentThreadId, INFINITE, SetEvent};
-use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, FindWindowW, MSG, MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW, QS_ALLINPUT,
-    SW_RESTORE, SetForegroundWindow, ShowWindow, TranslateMessage,
-};
+use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, HANDLE};
+use windows::Win32::System::Threading::{CreateEventW, CreateMutexW, GetCurrentThreadId, INFINITE, SetEvent, WaitForSingleObject};
+use windows::Win32::UI::WindowsAndMessaging::{DispatchMessageW, GetMessageW, MSG, TranslateMessage};
 use windows::core::w;
 
 fn main() -> eframe::Result {
     let mut first_run = false;
     velopack::VelopackApp::build()
         .on_first_run(|_| first_run = true)
-        .on_before_uninstall_fast_callback(|_| {
-            config::set_autostart(false);
-            config::remove_all();
-        })
+        .on_before_uninstall_fast_callback(|_| uninstall())
         .run();
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
-        Some("--setup-cable") => {
-            let _ = cable::elevated_setup(args.get(2).map(std::path::Path::new));
-            return Ok(());
-        }
-        Some("--rename-cable") => {
-            let _ = cable::elevated_setup(None);
-            return Ok(());
-        }
+        Some("--setup-cable") => std::process::exit(cable::elevated_setup(args.get(2).map(std::path::Path::new)) as i32),
+        Some("--rename-cable") => std::process::exit(cable::elevated_setup(None) as i32),
+        Some("--restore-cable") => std::process::exit(cable::elevated_restore() as i32),
         _ => {}
     }
     if let [_, flag, input, output] = args.as_slice() {
@@ -67,35 +56,52 @@ fn main() -> eframe::Result {
         if first_run {
             ui::install_cable(shared.clone());
         }
-    } else if !shared.settings.lock().unwrap().rename_attempted && !cable::renamed() {
+    } else if first_run && !shared.settings.lock().unwrap().rename_attempted && !cable::renamed() {
         shared.update_quiet(|s| s.rename_attempted = true);
-        std::thread::spawn(|| cable::run_elevated("--rename-cable"));
+        std::thread::spawn(|| std::env::current_exe().map(|exe| cable::run_elevated(&exe, "--rename-cable", false)));
     }
-    let _tray = ui::tray(shared.clone(), unsafe { GetCurrentThreadId() });
+    let main_thread = unsafe { GetCurrentThreadId() };
+    ui::spawn_tray(shared.clone(), main_thread);
+    let show = show_event.0 as usize;
+    std::thread::spawn(move || loop {
+        unsafe { WaitForSingleObject(HANDLE(show as *mut _), INFINITE) };
+        ui::open_window(main_thread);
+    });
     if !minimized {
         ui::run(shared.clone());
     }
     loop {
-        wait_for_show(show_event);
+        wait_for_show();
         ui::run(shared.clone());
     }
 }
 
-fn wait_for_show(event: HANDLE) {
+fn wait_for_show() {
     let mut msg = MSG::default();
-    loop {
-        let r = unsafe { MsgWaitForMultipleObjects(Some(&[event]), false, INFINITE, QS_ALLINPUT) };
-        if r == WAIT_OBJECT_0 {
+    while unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
+        if msg.message == ui::WM_SHOW {
             return;
         }
-        while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
-            if msg.message == ui::WM_SHOW {
-                return;
-            }
-            unsafe {
-                let _ = TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-            }
+        unsafe {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    std::process::exit(0);
+}
+
+fn uninstall() {
+    config::set_autostart(false);
+    let settings = config::Settings::load();
+    if settings.ducking_saved {
+        config::restore_ducking(settings.ducking_original);
+    }
+    config::remove_all();
+    // Run the restore from a temp copy so the uninstaller can delete our install folder.
+    if let Ok(exe) = std::env::current_exe() {
+        let copy = std::env::temp_dir().join("VoiceIsolation-restore.exe");
+        if std::fs::copy(&exe, &copy).is_ok() {
+            let _ = cable::run_elevated(&copy, "--restore-cable", false);
         }
     }
 }
@@ -137,15 +143,7 @@ fn single_instance() -> Option<HANDLE> {
         if first {
             return Some(event);
         }
-        match FindWindowW(None, w!("Voice Isolation")) {
-            Ok(h) if !h.is_invalid() => {
-                let _ = ShowWindow(h, SW_RESTORE);
-                let _ = SetForegroundWindow(h);
-            }
-            _ => {
-                let _ = SetEvent(event);
-            }
-        }
+        let _ = SetEvent(event);
         None
     }
 }

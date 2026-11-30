@@ -14,14 +14,18 @@ use crate::engine::Backend;
 pub struct Settings {
     pub enabled: bool,
     pub input_device: Option<String>,
+    pub input_name: Option<String>,
     pub backend: Backend,
     pub rename_attempted: bool,
     pub strength: f32,
+    pub last_real_mic: Option<String>,
+    pub ducking_saved: bool,
+    pub ducking_original: Option<u32>,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { enabled: true, input_device: None, backend: Backend::Auto, rename_attempted: false, strength: 1.0 }
+        Self { enabled: true, input_device: None, input_name: None, backend: Backend::Auto, rename_attempted: false, strength: 0.9, last_real_mic: None, ducking_saved: false, ducking_original: None }
     }
 }
 
@@ -40,7 +44,10 @@ impl Settings {
     pub fn save(&self) {
         if let Some(p) = path() {
             let _ = std::fs::create_dir_all(p.parent().unwrap());
-            let _ = std::fs::write(p, serde_json::to_vec_pretty(self).unwrap());
+            let tmp = p.with_extension("tmp");
+            if std::fs::write(&tmp, serde_json::to_vec_pretty(self).unwrap()).is_ok() {
+                let _ = std::fs::rename(&tmp, &p);
+            }
         }
     }
 }
@@ -74,20 +81,30 @@ pub fn set_autostart(on: bool) {
 
 /// UserDuckingPreference 3 = "Do nothing" when Windows detects communications activity.
 pub fn ducking_disabled() -> bool {
+    ducking_value() == Some(3)
+}
+
+pub fn ducking_value() -> Option<u32> {
     let mut v = 0u32;
     let mut sz = 4u32;
-    unsafe {
-        RegGetValueW(
-            HKEY_CURRENT_USER,
-            AUDIO_KEY,
-            DUCK_VALUE,
-            RRF_RT_ANY,
-            None,
-            Some(&mut v as *mut u32 as *mut _),
-            Some(&mut sz),
-        )
-        .is_ok()
-            && v == 3
+    let ok = unsafe {
+        RegGetValueW(HKEY_CURRENT_USER, AUDIO_KEY, DUCK_VALUE, RRF_RT_ANY, None, Some(&mut v as *mut u32 as *mut _), Some(&mut sz))
+            .is_ok()
+    };
+    ok.then_some(v)
+}
+
+pub fn restore_ducking(original: Option<u32>) {
+    match original {
+        Some(v) => unsafe {
+            if let Some(k) = open(AUDIO_KEY) {
+                let _ = RegSetValueExW(k, DUCK_VALUE, None, REG_DWORD, Some(&v.to_le_bytes()));
+                let _ = RegCloseKey(k);
+            }
+        },
+        None => unsafe {
+            let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, AUDIO_KEY, DUCK_VALUE);
+        },
     }
 }
 
