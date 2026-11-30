@@ -26,6 +26,7 @@ pub struct Shared {
     pub level_in: AtomicF32,
     pub level_out: AtomicF32,
     pub infer_us: AtomicF32,
+    pub strength: AtomicF32,
     pub cable_missing: AtomicBool,
     pub cable_installing: AtomicBool,
     pub update: Mutex<Option<velopack::VelopackAsset>>,
@@ -136,6 +137,7 @@ fn run(
     let cable = find_cable(&enumerator);
     shared.cable_missing.store(cable.is_err(), Relaxed);
     let cable = cable?;
+    let cable_id = cable.get_id().unwrap_or_default();
     let mic_name = mic.get_friendlyname().unwrap_or_default();
 
     let format = WaveFormat::new(32, 32, SampleType::Float, SAMPLE_RATE, 1, None);
@@ -188,6 +190,7 @@ fn run(
     let mut bytes: Vec<u8> = Vec::with_capacity(render_size * 4);
     let mut was_enabled = shared.enabled.load(Relaxed);
     let mut level = (HOP * 9 / 4) as f32;
+    let mut agc = Agc::default();
     let default_id = || enumerator.get_default_device(Direction::Capture).and_then(|d| d.get_id()).ok();
     let follow_default = settings.input_device.is_none();
     let start_default = default_id();
@@ -200,11 +203,12 @@ fn run(
         if event.wait_for_event(1000).is_err() {
             break Err(anyhow!("Microphone stopped responding"));
         }
-        if follow_default && last_poll.elapsed() > Duration::from_secs(2) {
+        if last_poll.elapsed() > Duration::from_secs(2) {
             last_poll = Instant::now();
-            if default_id() != start_default {
+            if follow_default && default_id() != start_default {
                 break Ok(());
             }
+            guard_speakers(shared, &enumerator, &cable_id);
         }
         let enabled_now = shared.enabled.load(Relaxed);
         if enabled_now && !was_enabled {
@@ -243,6 +247,7 @@ fn run(
             pos += HOP;
             peak_in = hop.iter().fold(peak_in, |m, s| m.max(s.abs()));
             if enabled_now {
+                dn.set_strength(shared.strength.get());
                 let t = Instant::now();
                 if let Err(e) = dn.process(&mut hop) {
                     failed = Some(e);
@@ -250,6 +255,7 @@ fn run(
                 }
                 let us = t.elapsed().as_secs_f32() * 1e6;
                 shared.infer_us.set(shared.infer_us.get() * 0.95 + us * 0.05);
+                agc.process(&mut hop);
             }
             peak_out = hop.iter().fold(peak_out, |m, s| m.max(s.abs()));
             out.extend(hop);
@@ -293,6 +299,37 @@ fn run(
     result
 }
 
+/// Brings speech to a steady loudness; only adapts while someone is talking.
+struct Agc {
+    level: f32,
+    gain: f32,
+}
+
+impl Default for Agc {
+    fn default() -> Self {
+        Self { level: AGC_TARGET, gain: 1.0 }
+    }
+}
+
+const AGC_TARGET: f32 = 0.1;
+
+impl Agc {
+    fn process(&mut self, hop: &mut [f32; HOP]) {
+        let rms = (hop.iter().map(|s| s * s).sum::<f32>() / HOP as f32).sqrt();
+        if rms > 0.003 {
+            let k = if rms > self.level { 0.3 } else { 0.02 };
+            self.level += (rms - self.level) * k;
+        }
+        let want = (AGC_TARGET / self.level.max(1e-4)).clamp(0.5, 8.0);
+        for s in hop.iter_mut() {
+            self.gain += (want - self.gain) * 0.0005;
+            let v = *s * self.gain;
+            let a = v.abs();
+            *s = if a > 0.9 { v.signum() * (0.9 + 0.1 * ((a - 0.9) / 0.1).tanh()) } else { v };
+        }
+    }
+}
+
 const XFADE: usize = 96;
 
 fn stretch(out: &mut VecDeque<f32>, delta: i32) {
@@ -316,6 +353,27 @@ fn stretch(out: &mut VecDeque<f32>, delta: i32) {
     }
     for j in 0..m {
         out[j] = at(j);
+    }
+}
+
+static LAST_SPEAKERS: Mutex<Option<String>> = Mutex::new(None);
+
+// If the cable's feed becomes the default output, all system audio would go into the mic.
+fn guard_speakers(shared: &Shared, e: &DeviceEnumerator, cable_id: &str) {
+    let Ok(id) = e.get_default_device(Direction::Render).and_then(|d| d.get_id()) else { return };
+    if id != cable_id {
+        *LAST_SPEAKERS.lock().unwrap() = Some(id);
+        return;
+    }
+    let fallback = LAST_SPEAKERS.lock().unwrap().clone().or_else(|| {
+        let coll = e.get_device_collection(Direction::Render).ok()?;
+        coll.into_iter().flatten().find(|d| !d.get_friendlyname().unwrap_or_default().contains(CABLE))?.get_id().ok()
+    });
+    if let Some(target) = fallback {
+        if crate::policy::set_default(&target).is_ok() {
+            let name = e.get_device(&target).and_then(|d| d.get_friendlyname()).unwrap_or_default();
+            shared.set_status(|s| s.message = format!("Switched speakers back to {name}"));
+        }
     }
 }
 
@@ -349,7 +407,9 @@ fn find_input(e: &DeviceEnumerator, id: Option<&str>) -> Result<Device> {
     if !is_virtual(&default.get_friendlyname().unwrap_or_default()) {
         return Ok(default);
     }
-    let real = list_inputs().into_iter().find(|d| !is_virtual(&d.1));
+    let inputs: Vec<_> = list_inputs().into_iter().filter(|d| !is_virtual(&d.1)).collect();
+    let is_cam = |n: &str| ["webcam", "camera"].iter().any(|c| n.to_lowercase().contains(c));
+    let real = inputs.iter().find(|d| !is_cam(&d.1)).or(inputs.first()).cloned();
     let (id, _) = real.ok_or_else(|| anyhow!("No microphone found"))?;
     Ok(e.get_device(&id)?)
 }

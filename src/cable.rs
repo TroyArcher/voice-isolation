@@ -23,6 +23,7 @@ const PAGE: &str = "https://vb-audio.com/Cable/";
 const FALLBACK: &str = "https://download.vb-audio.com/Download_CABLE/VBCABLE_Driver_Pack45.zip";
 
 pub const MIC_NAME: &str = "Voice Isolation (VB-Audio Virtual Cable)";
+const FEED_DESC: &str = "Voice Isolation Feed - do not select";
 
 /// Downloads VB-Audio's official driver pack, then relaunches us elevated (one UAC prompt)
 /// to run their installer and rename the cable's microphone.
@@ -68,9 +69,7 @@ pub fn elevated_setup(setup: Option<&Path>) -> Result<()> {
 const DEVNODE_DESC: PROPERTYKEY = PROPERTYKEY { fmtid: GUID::from_u128(0xb3f8fa53_0004_438e_9003_51a46e139bfc), pid: 6 };
 
 fn cable_mic() -> Option<wasapi::Device> {
-    let e = wasapi::DeviceEnumerator::new().ok()?;
-    let coll = e.get_device_collection(wasapi::Direction::Capture).ok()?;
-    coll.into_iter().flatten().find(|d| prop_string(d, &DEVNODE_DESC).is_some_and(|n| n.contains("VB-Audio Virtual Cable")))
+    cable_endpoints(wasapi::Direction::Capture).into_iter().next()
 }
 
 fn prop_string(d: &wasapi::Device, key: &PROPERTYKEY) -> Option<String> {
@@ -100,12 +99,36 @@ fn rename() -> Result<()> {
         }
         std::thread::sleep(std::time::Duration::from_secs(1));
     };
+    set_desc(&dev, "Voice Isolation")?;
+    for d in cable_endpoints(wasapi::Direction::Render) {
+        let name = d.get_friendlyname().unwrap_or_default().to_lowercase();
+        if name.contains("16ch") || name.contains("16 ch") {
+            if let Ok(id) = d.get_id() {
+                let _ = crate::policy::set_enabled(&id, false);
+            }
+        } else {
+            set_desc(&d, FEED_DESC)?;
+        }
+    }
+    Ok(())
+}
+
+fn set_desc(d: &wasapi::Device, desc: &str) -> Result<()> {
     unsafe {
-        let store = dev.as_immdevice().OpenPropertyStore(STGM_READWRITE)?;
-        store.SetValue(&PKEY_Device_DeviceDesc, &lpwstr("Voice Isolation")?)?;
+        let store = d.as_immdevice().OpenPropertyStore(STGM_READWRITE)?;
+        store.SetValue(&PKEY_Device_DeviceDesc, &lpwstr(desc)?)?;
         store.Commit()?;
     }
     Ok(())
+}
+
+fn cable_endpoints(dir: wasapi::Direction) -> Vec<wasapi::Device> {
+    let Ok(e) = wasapi::DeviceEnumerator::new() else { return Vec::new() };
+    let Ok(coll) = e.get_device_collection(dir) else { return Vec::new() };
+    coll.into_iter()
+        .flatten()
+        .filter(|d| prop_string(d, &DEVNODE_DESC).is_some_and(|n| n.contains("VB-Audio Virtual Cable")))
+        .collect()
 }
 
 // Endpoint property stores only accept VT_LPWSTR strings (VT_BSTR corrupts the device entry).

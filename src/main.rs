@@ -4,6 +4,7 @@ mod audio;
 mod cable;
 mod config;
 mod engine;
+mod policy;
 mod ui;
 mod update;
 
@@ -54,6 +55,7 @@ fn main() -> eframe::Result {
     let settings = config::Settings::load();
     let shared = Arc::new(audio::Shared::default());
     shared.enabled.store(settings.enabled, Relaxed);
+    shared.strength.set(settings.strength);
     *shared.settings.lock().unwrap() = settings;
 
     audio::spawn(shared.clone(), ui::repaint);

@@ -37,6 +37,7 @@ pub struct Denoiser {
     states: Vec<(String, Tensor<f32>)>,
     initial: Vec<Vec<f32>>,
     frame: Tensor<f32>,
+    mix: Tensor<f32>,
     pub device: &'static str,
     pub note: String,
 }
@@ -69,7 +70,7 @@ impl Denoiser {
 
         let mut states = Vec::new();
         let mut initial = Vec::new();
-        for input in session.inputs().iter().skip(1) {
+        for input in session.inputs().iter().filter(|i| i.name() != "input_frame" && i.name() != "mix") {
             let shape: Vec<i64> = input
                 .dtype()
                 .tensor_shape()
@@ -88,7 +89,8 @@ impl Denoiser {
             initial.push(init);
         }
         let frame = Tensor::from_array(([HOP as i64], vec![0f32; HOP]))?;
-        Ok(Self { session, states, initial, frame, device: if gpu { "GPU" } else { "CPU" }, note: String::new() })
+        let mix = Tensor::from_array(([1i64], vec![0f32]))?;
+        Ok(Self { session, states, initial, frame, mix, device: if gpu { "GPU" } else { "CPU" }, note: String::new() })
     }
 
     pub fn reset(&mut self) {
@@ -97,10 +99,17 @@ impl Denoiser {
         }
     }
 
+    /// 1.0 removes all noise; lower values cap the reduction (down to 6 dB) to keep word endings.
+    pub fn set_strength(&mut self, strength: f32) {
+        let mix = if strength >= 0.999 { 0.0 } else { 10f32.powf(-(6.0 + 34.0 * strength.max(0.0)) / 20.0) };
+        self.mix.extract_tensor_mut().1[0] = mix;
+    }
+
     pub fn process(&mut self, audio: &mut [f32; HOP]) -> Result<()> {
         self.frame.extract_tensor_mut().1.copy_from_slice(audio);
         let mut inputs: Vec<(Cow<str>, SessionInputValue)> = Vec::with_capacity(self.states.len() + 1);
         inputs.push(("input_frame".into(), (&self.frame).into()));
+        inputs.push(("mix".into(), (&self.mix).into()));
         for (name, t) in &self.states {
             inputs.push((name.as_str().into(), t.into()));
         }

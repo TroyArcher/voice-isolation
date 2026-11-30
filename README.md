@@ -24,6 +24,11 @@ Settings → Apps.
 
 Closing the window keeps it running in the tray. Right-click the tray icon to toggle or quit.
 
+The **Strength** slider trades a little background noise for more natural word endings, and
+speech is automatically leveled to a consistent volume. VB-CABLE's playback side is renamed
+"Voice Isolation Feed - do not select". If it ever becomes your default speakers, the app switches
+back automatically.
+
 In Discord, turn off its own noise suppression (Krisp) to avoid double processing, and keep Echo
 Cancellation on if you use speakers.
 

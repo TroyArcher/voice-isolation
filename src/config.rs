@@ -16,11 +16,12 @@ pub struct Settings {
     pub input_device: Option<String>,
     pub backend: Backend,
     pub rename_attempted: bool,
+    pub strength: f32,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { enabled: true, input_device: None, backend: Backend::Auto, rename_attempted: false }
+        Self { enabled: true, input_device: None, backend: Backend::Auto, rename_attempted: false, strength: 1.0 }
     }
 }
 

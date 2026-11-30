@@ -134,12 +134,26 @@ inaudible micro time-stretch that can track up to ~2000 ppm. Hard drops and sile
 as emergency fallbacks. In a 60 s bypass recording with no noise processing, nothing was dropped or
 padded.
 
+### Strength and leveling
+
+A `mix` input was added to the graph. It blends the time-aligned noisy spectrum back into the
+enhanced one before synthesis, which caps the maximum reduction (6–40 dB, unlimited at 100%) without
+comb filtering. mix = 0 is bit-identical to the original graph, and mix = 1 reproduces the input
+exactly (32 ms delay). After the model, an AGC levels speech to about -20 dBFS RMS (+18 dB max,
+-6 dB min). It only adapts while speech is present and holds its gain in silence, with a soft
+limiter above -1 dBFS.
+
 ### Device handling
 
 - Only one instance runs (named mutex). A second launch shows the existing window.
 - With "System default" selected, the default mic is polled every 2 s and the stream follows changes.
+- One elevated step at setup renames the cable's mic to "Voice Isolation" and its playback side to
+  "Voice Isolation Feed - do not select", and disables VB-CABLE's unused 16-channel output
+  (`IPolicyConfig`). Endpoint descriptions must be written as `VT_LPWSTR`; `VT_BSTR` corrupts the
+  endpoint.
+- If the cable's feed becomes the default playback device, the previous speakers are restored.
 - If the default is itself a virtual mic (VB-CABLE, RTX Voice, NVIDIA Broadcast, Krisp), the first
-  physical mic is used instead, which prevents silence and feedback loops through the cable.
+  physical non-webcam mic is used instead, which prevents silence and feedback loops through the cable.
 
 ### UI
 
@@ -167,5 +181,4 @@ Settings live in `%APPDATA%\VoiceIsolation\config.json`.
 - **Echo cancellation** before the model, using a speaker loopback as reference. Deferred because call
   apps already run AEC on the virtual mic, and Windows' built-in AEC requires the Communications
   category, which triggers ducking.
-- Suppression strength (mix in delay-aligned attenuated original audio) if users find speech damage.
 - macOS (CoreAudio + an AudioServerPlugIn virtual device) and Linux (PipeWire virtual source).

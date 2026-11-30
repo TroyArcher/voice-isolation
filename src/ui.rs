@@ -79,7 +79,7 @@ pub fn run(shared: Arc<Shared>) {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Voice Isolation")
-            .with_inner_size([340.0, 360.0])
+            .with_inner_size([340.0, 400.0])
             .with_resizable(false)
             .with_maximize_button(false)
             .with_icon(egui::IconData { rgba, width: size, height: size }),
@@ -171,6 +171,20 @@ impl eframe::App for App {
             if combo.response.clicked() {
                 self.inputs = crate::audio::list_inputs();
             }
+
+            ui.horizontal(|ui| {
+                ui.label("Strength");
+                let mut pct = sh.strength.get() * 100.0;
+                let r = ui.add(egui::Slider::new(&mut pct, 0.0..=100.0).suffix("%").show_value(true));
+                if r.changed() {
+                    sh.strength.set(pct / 100.0);
+                }
+                if r.drag_stopped() || (r.changed() && !r.dragged()) {
+                    sh.update_quiet(|s| s.strength = pct / 100.0);
+                }
+            })
+            .response
+            .on_hover_text("Lower keeps more of your voice's natural tail at the cost of a little background noise");
 
             let (lin, lout) = (sh.level_in.get(), sh.level_out.get());
             meter(ui, "In", lin);
