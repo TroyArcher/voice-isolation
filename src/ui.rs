@@ -79,7 +79,7 @@ pub fn run(shared: Arc<Shared>) {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Voice Isolation")
-            .with_inner_size([340.0, 410.0])
+            .with_inner_size([340.0, 340.0])
             .with_resizable(false)
             .with_maximize_button(false)
             .with_icon(egui::IconData { rgba, width: size, height: size }),
@@ -98,6 +98,7 @@ pub fn run(shared: Arc<Shared>) {
                 inputs: crate::audio::list_inputs(),
                 no_ducking: config::ducking_disabled(),
                 mic_name: if crate::cable::renamed() { crate::cable::MIC_NAME } else { CABLE_CAPTURE },
+                height: 0.0,
             }))
         }),
     );
@@ -124,6 +125,7 @@ struct App {
     inputs: Vec<(String, String)>,
     no_ducking: bool,
     mic_name: &'static str,
+    height: f32,
 }
 
 impl eframe::App for App {
@@ -134,8 +136,8 @@ impl eframe::App for App {
         let settings = sh.settings.lock().unwrap().clone();
         let mut enabled = sh.enabled.load(Relaxed);
 
-        egui::CentralPanel::default().show(ui, |ui| {
-            ui.spacing_mut().item_spacing = vec2(8.0, 10.0);
+        let content = egui::CentralPanel::default().show(ui, |ui| {
+            ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
             ui.horizontal(|ui| {
                 ui.heading(RichText::new("Voice Isolation").strong());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -249,8 +251,14 @@ impl eframe::App for App {
                 ui.label(RichText::new(format!("Version {} · by Troy Archer ·", env!("CARGO_PKG_VERSION"))).small().weak());
                 ui.hyperlink_to(RichText::new("GitHub").small(), "https://github.com/TroyArcher/voice-isolation");
             });
+            ui.cursor().top()
         });
 
+        let height = (content.inner + 4.0).ceil().clamp(200.0, 700.0);
+        if (height - self.height).abs() > 1.0 {
+            self.height = height;
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(vec2(340.0, height)));
+        }
         ctx.request_repaint_after(Duration::from_millis(50));
     }
 }
