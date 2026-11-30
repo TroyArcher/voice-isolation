@@ -1,6 +1,7 @@
 # Builds, packages (Velopack) and publishes a GitHub release for the version in Cargo.toml.
 # Requires: .NET SDK, `dotnet tool install -g vpk`, gh logged in as the repo owner.
 $ErrorActionPreference = 'Stop'
+$env:PATH = "C:\Program Files\dotnet;$env:USERPROFILE\.dotnet	ools;$env:PATH"
 Set-Location (Split-Path $PSScriptRoot)
 
 $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
