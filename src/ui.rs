@@ -98,6 +98,7 @@ pub fn run(shared: Arc<Shared>) {
                 inputs: crate::audio::list_inputs(),
                 autostart: config::autostart(),
                 no_ducking: config::ducking_disabled(),
+                mic_name: if crate::cable::renamed() { crate::cable::MIC_NAME } else { CABLE_CAPTURE },
             }))
         }),
     );
@@ -124,6 +125,7 @@ struct App {
     inputs: Vec<(String, String)>,
     autostart: bool,
     no_ducking: bool,
+    mic_name: &'static str,
 }
 
 impl eframe::App for App {
@@ -227,7 +229,8 @@ impl eframe::App for App {
             }
             ui.label(
                 RichText::new(format!(
-                    "In your call app, pick the microphone \"{CABLE_CAPTURE}\".  v{}",
+                    "In your call app, pick the microphone \"{}\".  v{}",
+                    self.mic_name,
                     env!("CARGO_PKG_VERSION")
                 ))
                 .small()

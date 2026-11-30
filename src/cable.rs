@@ -3,19 +3,29 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
+use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_DeviceDesc;
 use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::PROPERTYKEY;
+use windows::Win32::System::Com::{CoTaskMemFree, STGM_READ, STGM_READWRITE};
+
+use windows::core::GUID;
+use windows::Win32::System::Com::StructuredStorage::{PROPVARIANT, PropVariantToStringAlloc};
 use windows::Win32::Security::WinTrust::{
     WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_DATA, WINTRUST_DATA_0, WINTRUST_FILE_INFO, WTD_CHOICE_FILE,
     WTD_REVOKE_NONE, WTD_STATEACTION_CLOSE, WTD_STATEACTION_VERIFY, WTD_UI_NONE, WinVerifyTrust,
 };
-use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::System::Variant::VT_LPWSTR;
+use windows::Win32::UI::Shell::{SHStrDupW, ShellExecuteW};
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::{PCWSTR, w};
 
 const PAGE: &str = "https://vb-audio.com/Cable/";
 const FALLBACK: &str = "https://download.vb-audio.com/Download_CABLE/VBCABLE_Driver_Pack45.zip";
 
-/// Downloads VB-Audio's official driver pack and launches their installer (UAC prompt).
+pub const MIC_NAME: &str = "Voice Isolation (VB-Audio Virtual Cable)";
+
+/// Downloads VB-Audio's official driver pack, then relaunches us elevated (one UAC prompt)
+/// to run their installer and rename the cable's microphone.
 pub fn install() -> Result<()> {
     let url = latest_url().unwrap_or_else(|| FALLBACK.to_string());
     let zip = ureq::get(&url)
@@ -29,18 +39,86 @@ pub fn install() -> Result<()> {
     let _ = std::fs::remove_dir_all(&dir);
     zip::ZipArchive::new(Cursor::new(zip))?.extract(&dir)?;
     let setup = dir.join("VBCABLE_Setup_x64.exe");
-    if !signature_valid(&setup) {
-        bail!("VB-CABLE installer signature check failed");
-    }
-    let file = wide(setup.as_os_str());
-    let cwd = wide(dir.as_os_str());
+    run_elevated(&format!("--setup-cable \"{}\"", setup.display()))
+}
+
+pub fn run_elevated(args: &str) -> Result<()> {
+    let exe = wide(std::env::current_exe()?.as_os_str());
+    let params = wide(std::ffi::OsStr::new(args));
     let r = unsafe {
-        ShellExecuteW(Some(HWND::default()), w!("runas"), PCWSTR(file.as_ptr()), PCWSTR::null(), PCWSTR(cwd.as_ptr()), SW_SHOWNORMAL)
+        ShellExecuteW(Some(HWND::default()), w!("runas"), PCWSTR(exe.as_ptr()), PCWSTR(params.as_ptr()), PCWSTR::null(), SW_SHOWNORMAL)
     };
     if r.0 as usize <= 32 {
-        bail!("VB-CABLE installer was cancelled");
+        bail!("Setup was cancelled");
     }
     Ok(())
+}
+
+/// Runs in the elevated helper process.
+pub fn elevated_setup(setup: Option<&Path>) -> Result<()> {
+    if let Some(setup) = setup {
+        if !signature_valid(setup) {
+            bail!("VB-CABLE installer signature check failed");
+        }
+        std::process::Command::new(setup).current_dir(setup.parent().unwrap()).status()?;
+    }
+    rename()
+}
+
+const DEVNODE_DESC: PROPERTYKEY = PROPERTYKEY { fmtid: GUID::from_u128(0xb3f8fa53_0004_438e_9003_51a46e139bfc), pid: 6 };
+
+fn cable_mic() -> Option<wasapi::Device> {
+    let e = wasapi::DeviceEnumerator::new().ok()?;
+    let coll = e.get_device_collection(wasapi::Direction::Capture).ok()?;
+    coll.into_iter().flatten().find(|d| prop_string(d, &DEVNODE_DESC).is_some_and(|n| n.contains("VB-Audio Virtual Cable")))
+}
+
+fn prop_string(d: &wasapi::Device, key: &PROPERTYKEY) -> Option<String> {
+    unsafe {
+        let store = d.as_immdevice().OpenPropertyStore(STGM_READ).ok()?;
+        let v = store.GetValue(key).ok()?;
+        let p = PropVariantToStringAlloc(&v).ok()?;
+        let s = p.to_string().ok();
+        CoTaskMemFree(Some(p.0 as *const _));
+        s
+    }
+}
+
+pub fn renamed() -> bool {
+    cable_mic().is_some_and(|d| d.get_friendlyname().unwrap_or_default() == MIC_NAME)
+}
+
+fn rename() -> Result<()> {
+    let _ = wasapi::initialize_mta();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
+    let dev = loop {
+        if let Some(d) = cable_mic() {
+            break d;
+        }
+        if std::time::Instant::now() > deadline {
+            bail!("VB-CABLE microphone not found");
+        }
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    };
+    unsafe {
+        let store = dev.as_immdevice().OpenPropertyStore(STGM_READWRITE)?;
+        store.SetValue(&PKEY_Device_DeviceDesc, &lpwstr("Voice Isolation")?)?;
+        store.Commit()?;
+    }
+    Ok(())
+}
+
+// Endpoint property stores only accept VT_LPWSTR strings (VT_BSTR corrupts the device entry).
+fn lpwstr(s: &str) -> Result<PROPVARIANT> {
+    let w = wide(std::ffi::OsStr::new(s));
+    unsafe {
+        let p = SHStrDupW(PCWSTR(w.as_ptr()))?;
+        let mut v = PROPVARIANT::default();
+        let inner = &mut *v.Anonymous.Anonymous;
+        inner.vt = VT_LPWSTR;
+        inner.Anonymous.pwszVal = p;
+        Ok(v)
+    }
 }
 
 fn latest_url() -> Option<String> {

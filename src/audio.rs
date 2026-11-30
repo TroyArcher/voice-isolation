@@ -329,7 +329,7 @@ pub fn list_inputs() -> Vec<(String, String)> {
         if let Ok(coll) = e.get_device_collection(Direction::Capture) {
             for d in coll.into_iter().flatten() {
                 if let (Ok(id), Ok(name)) = (d.get_id(), d.get_friendlyname()) {
-                    if !name.contains(CABLE) {
+                    if !name.contains(CABLE) && !name.contains("Voice Isolation") {
                         v.push((id, name));
                     }
                 }
@@ -355,14 +355,14 @@ fn find_input(e: &DeviceEnumerator, id: Option<&str>) -> Result<Device> {
 }
 
 fn is_virtual(name: &str) -> bool {
-    [CABLE, "RTX Voice", "NVIDIA Broadcast", "Krisp"].iter().any(|v| name.contains(v))
+    [CABLE, "Voice Isolation", "RTX Voice", "NVIDIA Broadcast", "Krisp"].iter().any(|v| name.contains(v))
 }
 
 fn find_cable(e: &DeviceEnumerator) -> Result<Device> {
     let coll = e.get_device_collection(Direction::Render)?;
     for d in coll.into_iter().flatten() {
         let name = d.get_friendlyname().unwrap_or_default();
-        if name.contains(CABLE) && !name.contains("16 Ch") {
+        if name.contains(CABLE) && !name.to_lowercase().contains("16 ch") && !name.to_lowercase().contains("16ch") {
             return Ok(d);
         }
     }

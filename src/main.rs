@@ -28,6 +28,17 @@ fn main() -> eframe::Result {
         })
         .run();
     let args: Vec<String> = std::env::args().collect();
+    match args.get(1).map(String::as_str) {
+        Some("--setup-cable") => {
+            let _ = cable::elevated_setup(args.get(2).map(std::path::Path::new));
+            return Ok(());
+        }
+        Some("--rename-cable") => {
+            let _ = cable::elevated_setup(None);
+            return Ok(());
+        }
+        _ => {}
+    }
     if let [_, flag, input, output] = args.as_slice() {
         if flag == "--process" {
             if let Err(e) = process_file(input, output) {
@@ -38,6 +49,7 @@ fn main() -> eframe::Result {
         }
     }
     let Some(show_event) = single_instance() else { return Ok(()) };
+    let _ = wasapi::initialize_sta();
     let minimized = args.iter().any(|a| a == "--minimized");
     let settings = config::Settings::load();
     let shared = Arc::new(audio::Shared::default());
@@ -48,9 +60,14 @@ fn main() -> eframe::Result {
     update::spawn(shared.clone());
     if first_run {
         config::set_autostart(true);
-        if !audio::cable_present() {
+    }
+    if !audio::cable_present() {
+        if first_run {
             ui::install_cable(shared.clone());
         }
+    } else if !shared.settings.lock().unwrap().rename_attempted && !cable::renamed() {
+        shared.update_quiet(|s| s.rename_attempted = true);
+        std::thread::spawn(|| cable::run_elevated("--rename-cable"));
     }
     let _tray = ui::tray(shared.clone(), unsafe { GetCurrentThreadId() });
     if !minimized {

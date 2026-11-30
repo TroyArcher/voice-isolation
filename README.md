@@ -14,9 +14,9 @@ NVIDIA RTX Voice and Krisp that shows up as a normal microphone in any app.
    (Until releases are code-signed, Windows may say "Windows protected your PC": click
    **More info → Run anyway**.)
 2. On first launch the app installs [VB-CABLE](https://vb-audio.com/Cable/), the free virtual
-   audio driver it outputs through. Approve the admin prompt and click **Install Driver**. Restart
-   if Windows asks.
-3. In Discord, Zoom, Teams, OBS etc., set the microphone to **CABLE Output (VB-Audio Virtual Cable)**.
+   audio driver it outputs through, and renames its microphone to "Voice Isolation". Approve the
+   admin prompt and click **Install Driver**. Restart if Windows asks.
+3. In Discord, Zoom, Teams, OBS etc., set the microphone to **Voice Isolation (VB-Audio Virtual Cable)**.
 
 It starts with Windows and updates itself: new versions download in the background, install
 the next time it starts, or right away via the "Update" button. Uninstall it from Windows
