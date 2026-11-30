@@ -1,6 +1,5 @@
 # Builds, packages (Velopack) and publishes a GitHub release for the version in Cargo.toml.
 # Requires: .NET SDK, `dotnet tool install -g vpk`, gh logged in as the repo owner.
-$ErrorActionPreference = 'Stop'
 $env:PATH = "C:\Program Files\dotnet;$env:USERPROFILE\.dotnet\tools;$env:PATH"
 Set-Location (Split-Path $PSScriptRoot)
 
