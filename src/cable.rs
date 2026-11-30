@@ -35,7 +35,7 @@ pub fn install() -> Result<()> {
         .with_config()
         .limit(64 << 20)
         .read_to_vec()
-        .context("downloading VB-CABLE")?;
+        .context("Couldn’t download the VB-CABLE driver")?;
     let dir = std::env::temp_dir().join("VoiceIsolation-VBCABLE");
     let _ = std::fs::remove_dir_all(&dir);
     zip::ZipArchive::new(Cursor::new(zip))?.extract(&dir)?;
@@ -50,7 +50,7 @@ pub fn run_elevated(args: &str) -> Result<()> {
         ShellExecuteW(Some(HWND::default()), w!("runas"), PCWSTR(exe.as_ptr()), PCWSTR(params.as_ptr()), PCWSTR::null(), SW_SHOWNORMAL)
     };
     if r.0 as usize <= 32 {
-        bail!("Setup was cancelled");
+        bail!("Driver setup was cancelled");
     }
     Ok(())
 }
@@ -59,7 +59,7 @@ pub fn run_elevated(args: &str) -> Result<()> {
 pub fn elevated_setup(setup: Option<&Path>) -> Result<()> {
     if let Some(setup) = setup {
         if !signature_valid(setup) {
-            bail!("VB-CABLE installer signature check failed");
+            bail!("The downloaded driver failed its security check. Please try again.");
         }
         std::process::Command::new(setup).current_dir(setup.parent().unwrap()).status()?;
     }
@@ -95,7 +95,7 @@ fn rename() -> Result<()> {
             break d;
         }
         if std::time::Instant::now() > deadline {
-            bail!("VB-CABLE microphone not found");
+            bail!("The VB-CABLE microphone didn’t appear. Restart Windows and open Voice Isolation again.");
         }
         std::thread::sleep(std::time::Duration::from_secs(1));
     };

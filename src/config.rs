@@ -56,10 +56,6 @@ const RUN_VALUE: PCWSTR = w!("VoiceIsolation");
 const AUDIO_KEY: PCWSTR = w!("Software\\Microsoft\\Multimedia\\Audio");
 const DUCK_VALUE: PCWSTR = w!("UserDuckingPreference");
 
-pub fn autostart() -> bool {
-    unsafe { RegGetValueW(HKEY_CURRENT_USER, RUN_KEY, RUN_VALUE, RRF_RT_ANY, None, None, None).is_ok() }
-}
-
 pub fn set_autostart(on: bool) {
     unsafe {
         if on {

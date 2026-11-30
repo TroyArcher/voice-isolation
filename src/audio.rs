@@ -82,7 +82,7 @@ pub fn spawn(shared: Arc<Shared>, repaint: impl Fn() + Send + 'static) -> thread
                 if denoiser.as_ref().map(|d| d.0) != Some(settings.backend) {
                     shared.set_status(|s| {
                         s.running = false;
-                        s.message = "Loading model…".into();
+                        s.message = "Starting…".into();
                     });
                     repaint();
                     match Denoiser::new(settings.backend) {
@@ -94,7 +94,7 @@ pub fn spawn(shared: Arc<Shared>, repaint: impl Fn() + Send + 'static) -> thread
                             denoiser = Some((settings.backend, d));
                         }
                         Err(e) => {
-                            shared.set_status(|s| s.message = format!("Model failed: {e:#}"));
+                            shared.set_status(|s| s.message = format!("Couldn’t start noise removal: {e:#}"));
                             repaint();
                             thread::sleep(Duration::from_secs(2));
                             continue;
@@ -201,7 +201,7 @@ fn run(
             break Ok(());
         }
         if event.wait_for_event(1000).is_err() {
-            break Err(anyhow!("Microphone stopped responding"));
+            break Err(anyhow!("Microphone disconnected. Reconnecting…"));
         }
         if last_poll.elapsed() > Duration::from_secs(2) {
             last_poll = Instant::now();
@@ -235,7 +235,7 @@ fn run(
             }
         }
         if let Some(e) = read_err {
-            break Err(e).context("Capture failed");
+            break Err(e).context("Couldn’t read from the microphone");
         }
 
         let mut peak_in = 0f32;
@@ -262,7 +262,7 @@ fn run(
         }
         pending.drain(..pos);
         if let Some(e) = failed {
-            break Err(e).context("Inference failed");
+            break Err(e).context("Noise removal stopped unexpectedly");
         }
         shared.level_in.set(peak_in.max(shared.level_in.get() * 0.8));
         shared.level_out.set(peak_out.max(shared.level_out.get() * 0.8));
@@ -372,7 +372,7 @@ fn guard_speakers(shared: &Shared, e: &DeviceEnumerator, cable_id: &str) {
     if let Some(target) = fallback {
         if crate::policy::set_default(&target).is_ok() {
             let name = e.get_device(&target).and_then(|d| d.get_friendlyname()).unwrap_or_default();
-            shared.set_status(|s| s.message = format!("Switched speakers back to {name}"));
+            shared.set_status(|s| s.message = format!("Restored your speakers to {name}"));
         }
     }
 }
@@ -410,7 +410,7 @@ fn find_input(e: &DeviceEnumerator, id: Option<&str>) -> Result<Device> {
     let inputs: Vec<_> = list_inputs().into_iter().filter(|d| !is_virtual(&d.1)).collect();
     let is_cam = |n: &str| ["webcam", "camera"].iter().any(|c| n.to_lowercase().contains(c));
     let real = inputs.iter().find(|d| !is_cam(&d.1)).or(inputs.first()).cloned();
-    let (id, _) = real.ok_or_else(|| anyhow!("No microphone found"))?;
+    let (id, _) = real.ok_or_else(|| anyhow!("No microphone found. Plug one in to continue."))?;
     Ok(e.get_device(&id)?)
 }
 
@@ -426,7 +426,7 @@ fn find_cable(e: &DeviceEnumerator) -> Result<Device> {
             return Ok(d);
         }
     }
-    Err(anyhow!("VB-CABLE is not installed"))
+    Err(anyhow!("The VB-CABLE audio driver isn’t installed yet"))
 }
 
 fn boost_thread() {

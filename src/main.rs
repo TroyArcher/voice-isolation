@@ -60,7 +60,7 @@ fn main() -> eframe::Result {
 
     audio::spawn(shared.clone(), ui::repaint);
     update::spawn(shared.clone());
-    if first_run {
+    if update::installed() {
         config::set_autostart(true);
     }
     if !audio::cable_present() {

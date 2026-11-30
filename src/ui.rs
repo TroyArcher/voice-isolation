@@ -27,8 +27,8 @@ pub fn repaint() {
 }
 
 pub fn tray(shared: Arc<Shared>, main_thread: u32) -> TrayIcon {
-    let show = MenuItem::with_id("show", "Open", true, None);
-    let toggle = MenuItem::with_id("toggle", "Toggle noise removal", true, None);
+    let show = MenuItem::with_id("show", "Open Voice Isolation", true, None);
+    let toggle = MenuItem::with_id("toggle", "Pause or resume noise removal", true, None);
     let quit = MenuItem::with_id("quit", "Quit", true, None);
     let menu = Menu::new();
     let _ = menu.append_items(&[&show, &toggle, &PredefinedMenuItem::separator(), &quit]);
@@ -79,7 +79,7 @@ pub fn run(shared: Arc<Shared>) {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Voice Isolation")
-            .with_inner_size([340.0, 400.0])
+            .with_inner_size([340.0, 410.0])
             .with_resizable(false)
             .with_maximize_button(false)
             .with_icon(egui::IconData { rgba, width: size, height: size }),
@@ -96,7 +96,6 @@ pub fn run(shared: Arc<Shared>) {
             Ok(Box::new(App {
                 shared,
                 inputs: crate::audio::list_inputs(),
-                autostart: config::autostart(),
                 no_ducking: config::ducking_disabled(),
                 mic_name: if crate::cable::renamed() { crate::cable::MIC_NAME } else { CABLE_CAPTURE },
             }))
@@ -123,7 +122,6 @@ pub fn install_cable(shared: Arc<Shared>) {
 struct App {
     shared: Arc<Shared>,
     inputs: Vec<(String, String)>,
-    autostart: bool,
     no_ducking: bool,
     mic_name: &'static str,
 }
@@ -153,14 +151,14 @@ impl eframe::App for App {
                 .as_ref()
                 .and_then(|id| self.inputs.iter().find(|d| &d.0 == id))
                 .map(|d| d.1.clone())
-                .unwrap_or_else(|| "System default".into());
+                .unwrap_or_else(|| "Windows default".into());
             ui.label("Microphone");
             let combo = egui::ComboBox::from_id_salt("mic")
                 .width(ui.available_width())
                 .selected_text(selected)
                 .show_ui(ui, |ui| {
                     let mut choice = settings.input_device.clone();
-                    ui.selectable_value(&mut choice, None, "System default");
+                    ui.selectable_value(&mut choice, None, "Windows default");
                     for (id, name) in &self.inputs {
                         ui.selectable_value(&mut choice, Some(id.clone()), name);
                     }
@@ -175,7 +173,7 @@ impl eframe::App for App {
             ui.horizontal(|ui| {
                 ui.label("Strength");
                 let mut pct = sh.strength.get() * 100.0;
-                let r = ui.add(egui::Slider::new(&mut pct, 0.0..=100.0).suffix("%").show_value(true));
+                let r = ui.add(egui::Slider::new(&mut pct, 0.0..=100.0).suffix("%").fixed_decimals(0));
                 if r.changed() {
                     sh.strength.set(pct / 100.0);
                 }
@@ -184,37 +182,45 @@ impl eframe::App for App {
                 }
             })
             .response
-            .on_hover_text("Lower keeps more of your voice's natural tail at the cost of a little background noise");
+            .on_hover_text("Lower settings keep more of the natural fade at the end of words, at the cost of a little background noise.");
 
             let (lin, lout) = (sh.level_in.get(), sh.level_out.get());
             meter(ui, "In", lin);
             meter(ui, "Out", lout);
 
-            let dot = if status.running { ACCENT } else { Color32::from_rgb(220, 80, 60) };
+            let dot = match (status.running, enabled) {
+                (true, true) => ACCENT,
+                (true, false) => Color32::from_rgb(200, 160, 40),
+                _ => Color32::from_rgb(220, 80, 60),
+            };
             ui.horizontal_wrapped(|ui| {
                 let (r, _) = ui.allocate_exact_size(vec2(8.0, 8.0), egui::Sense::hover());
                 ui.painter().circle_filled(r.center(), 4.0, dot);
                 ui.label(&status.message);
             });
             if status.running {
-                let us = sh.infer_us.get();
-                let load = us as f64 / HOP_BUDGET_US * 100.0;
-                ui.label(RichText::new(format!("{} · {:.1} ms/frame ({load:.0}% of budget)", status.device, us / 1000.0)).small());
-            }
-            if !status.note.is_empty() {
-                ui.label(RichText::new(&status.note).small().weak());
+                let detail = if enabled {
+                    let load = sh.infer_us.get() as f64 / HOP_BUDGET_US * 100.0;
+                    format!("Noise removal on {} · {load:.0}% of real-time budget", status.device)
+                } else {
+                    "Paused · your microphone passes through unchanged".to_string()
+                };
+                let r = ui.label(RichText::new(detail).small().weak());
+                if !status.note.is_empty() {
+                    r.on_hover_text(&status.note);
+                }
             }
             if sh.cable_missing.load(Relaxed) {
                 let busy = sh.cable_installing.load(Relaxed);
-                let text = if busy { "Installing VB-CABLE…" } else { "Install VB-CABLE (required, one time)" };
+                let text = if busy { "Installing audio driver…" } else { "Install the VB-CABLE audio driver" };
                 if ui.add_enabled(!busy, egui::Button::new(text)).clicked() {
                     install_cable(sh.clone());
                 }
             }
             let update = sh.update.lock().unwrap().clone();
             if let Some(asset) = update {
-                if ui.button(format!("Update to v{} and restart", asset.Version)).clicked() {
-                    crate::update::apply_and_restart(&sh, &asset);
+                if ui.button(format!("Restart to update to {}", asset.Version)).clicked() {
+                    crate::update::apply_and_restart(&asset);
                 }
             }
 
@@ -231,25 +237,18 @@ impl eframe::App for App {
                     sh.update(|s| s.backend = b);
                 }
             });
-            if ui.checkbox(&mut self.autostart, "Start with Windows").changed() {
-                config::set_autostart(self.autostart);
-            }
             if ui
-                .checkbox(&mut self.no_ducking, "Never lower other sounds during calls")
-                .on_hover_text("Sets Windows Sound > Communications to \"Do nothing\"")
+                .checkbox(&mut self.no_ducking, "Never lower other apps' volume during calls")
+                .on_hover_text("Sets Windows Sound → Communications to “Do nothing”.")
                 .changed()
             {
                 config::set_ducking_disabled(self.no_ducking);
             }
-            ui.label(
-                RichText::new(format!(
-                    "In your call app, pick the microphone \"{}\".  v{}",
-                    self.mic_name,
-                    env!("CARGO_PKG_VERSION")
-                ))
-                .small()
-                .weak(),
-            );
+            ui.label(RichText::new(format!("In Discord, Zoom or Teams, choose “{}” as your microphone.", self.mic_name)).small());
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(format!("Version {} · by Troy Archer ·", env!("CARGO_PKG_VERSION"))).small().weak());
+                ui.hyperlink_to(RichText::new("GitHub").small(), "https://github.com/TroyArcher/voice-isolation");
+            });
         });
 
         ctx.request_repaint_after(Duration::from_millis(50));

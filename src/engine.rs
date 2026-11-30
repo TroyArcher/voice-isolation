@@ -25,8 +25,8 @@ pub enum Backend {
 impl Backend {
     pub fn label(self) -> &'static str {
         match self {
-            Backend::Auto => "Auto",
-            Backend::Gpu => "GPU (DirectML)",
+            Backend::Auto => "Automatic",
+            Backend::Gpu => "GPU",
             Backend::Cpu => "CPU",
         }
     }
@@ -51,7 +51,7 @@ impl Denoiser {
                 let mut cpu = Self::build(false)?;
                 let c = cpu.benchmark()?;
                 cpu.reset();
-                cpu.note = format!("CPU p99 {:.1} ms", c / 1e3);
+                cpu.note = format!("Worst-case frame time: {:.1} ms on CPU", c / 1e3);
                 if c < HOP_BUDGET_US * 0.4 {
                     return Ok(cpu);
                 }
@@ -59,7 +59,7 @@ impl Denoiser {
                 let g = gpu.benchmark()?;
                 let mut best = if g < c { gpu } else { cpu };
                 best.reset();
-                best.note = format!("p99: GPU {:.1} ms, CPU {:.1} ms", g / 1e3, c / 1e3);
+                best.note = format!("Worst-case frame time: {:.1} ms on GPU, {:.1} ms on CPU", g / 1e3, c / 1e3);
                 Ok(best)
             }
         }

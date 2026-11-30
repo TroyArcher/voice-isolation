@@ -1,73 +1,130 @@
 # Voice Isolation
 
-Real-time AI noise removal for your microphone on Windows. A lightweight, open replacement for
-NVIDIA RTX Voice and Krisp that shows up as a normal microphone in any app.
+**A free, open-source alternative to NVIDIA RTX Voice for Windows.** Voice Isolation removes
+background noise from your microphone in real time (keyboard clatter, fans, dogs, birds, vacuum
+cleaners) and shows up as a normal microphone in Discord, Zoom, Teams, OBS and any other app.
+It works on any PC: no NVIDIA card, RTX card or GPU required.
 
-- **Studio-grade suppression:** [DeepFilterNet3](https://github.com/Rikorose/DeepFilterNet), full-band 48 kHz
-- **Light:** ~12% of one CPU core, ~26 MB of memory in the tray, or GPU via DirectML (auto-selected)
-- **No side effects:** never lowers your game or music volume, and never touches your speakers
-- **Minimal:** one small window, lives in the tray
+Created by [Troy Archer](https://github.com/TroyArcher).
+
+![Voice Isolation window](assets/screenshot.png)
+
+## Why this exists
+
+NVIDIA RTX Voice was a 2020 beta. NVIDIA has since moved its noise removal into
+[NVIDIA Broadcast](https://www.nvidia.com/en-us/geforce/broadcasting/broadcast-app/), which only
+runs on RTX graphics cards, and RTX Voice no longer receives updates. Its known problems, such as
+other apps getting quieter during calls and heavy GPU use on GTX cards, will not be fixed.
+
+Voice Isolation is an open-source replacement. Anyone can fix bugs, add features and publish
+updates, and installed copies update themselves automatically.
+
+## Features
+
+- **High-quality noise removal.** Built on [DeepFilterNet3](https://github.com/Rikorose/DeepFilterNet),
+  a full-band 48 kHz speech enhancement model. Your voice passes through essentially unchanged.
+- **Runs on anything.** Uses about 12% of one CPU core, or the GPU through DirectML (NVIDIA, AMD
+  or Intel). It picks the faster option automatically.
+- **No side effects.** It never lowers the volume of your games or music, and never touches your
+  speakers.
+- **Consistent volume.** Speech is leveled automatically, so you don't sound quieter than you
+  did before.
+- **Adjustable.** A Strength slider trades a little background noise for more natural word
+  endings.
+- **Out of the way.** It starts with Windows, lives in the system tray, uses about 26 MB of memory
+  and updates itself.
+- **Private.** All processing happens on your PC. Audio never leaves your machine.
 
 ## Install
 
-1. Download **`VoiceIsolation-win-Setup.exe`** from the [latest release](../../releases/latest) and run it.
-   (Until releases are code-signed, Windows may say "Windows protected your PC": click
-   **More info → Run anyway**.)
-2. On first launch the app installs [VB-CABLE](https://vb-audio.com/Cable/), the free virtual
-   audio driver it outputs through, and renames its microphone to "Voice Isolation". Approve the
-   admin prompt and click **Install Driver**. Restart if Windows asks.
-3. In Discord, Zoom, Teams, OBS etc., set the microphone to **Voice Isolation (VB-Audio Virtual Cable)**.
+1. Download **`VoiceIsolation-win-Setup.exe`** from the [latest release](../../releases/latest)
+   and run it. Releases are not code-signed yet, so Windows may show "Windows protected your PC".
+   Click **More info → Run anyway**.
+2. On first launch, Voice Isolation sets up [VB-CABLE](https://vb-audio.com/Cable/), the free
+   virtual audio driver it uses to create its microphone. Approve the administrator prompt and
+   click **Install Driver**. Restart if Windows asks you to.
+3. In Discord, Zoom, Teams or OBS, select **Voice Isolation (VB-Audio Virtual Cable)** as your
+   microphone.
 
-It starts with Windows and updates itself: new versions download in the background, install
-the next time it starts, or right away via the "Update" button. Uninstall it from Windows
-Settings → Apps.
+Then open Voice Isolation from the tray and pick the microphone you actually talk into.
 
-Closing the window keeps it running in the tray. Right-click the tray icon to toggle or quit.
+**Tips**
+- In Discord, set Noise Suppression to *None* to avoid processing your voice twice. Keep Echo
+  Cancellation on if you use speakers instead of headphones.
+- Lower the Strength slider to about 80% if the ends of your sentences sound clipped.
+- VB-CABLE also adds an output device named "Voice Isolation Feed - do not select". The app writes
+  to it internally. If it is ever set as your speakers, Voice Isolation switches them back.
 
-The **Strength** slider trades a little background noise for more natural word endings, and
-speech is automatically leveled to a consistent volume. VB-CABLE's playback side is renamed
-"Voice Isolation Feed - do not select". If it ever becomes your default speakers, the app switches
-back automatically.
-
-In Discord, turn off its own noise suppression (Krisp) to avoid double processing, and keep Echo
-Cancellation on if you use speakers.
+To uninstall, use Windows Settings → Apps → Voice Isolation.
 
 ## What it removes
 
-Measured with `scripts/eval.py` (real recordings, speech + noise at 0 and 10 dB SNR):
+Measured with [`scripts/eval.py`](scripts/eval.py) on real recordings, mixing speech with noise
+at 0 and 10 dB signal-to-noise ratio:
 
-| Sound                                   | Removed      |
-|-----------------------------------------|--------------|
-| Keyboard, mouse clicks, door knocks     | 19–47 dB     |
-| Birds, dogs, vacuum / fans              | 24–71 dB     |
-| Crying baby, laughing                   | 3–8 dB       |
+| Sound                                   | Reduction |
+|-----------------------------------------|-----------|
+| Keyboard, mouse clicks, door knocks     | 19–47 dB  |
+| Birds, dogs, vacuum cleaners, fans      | 24–71 dB  |
+| Crying baby, laughter                   | 3–8 dB    |
 
-Clean speech passes through essentially unchanged (40 dB SI-SDR). Like every general-purpose
-voice model, it keeps *human* sounds such as screaming kids or a TV voice, because those are
-voices too. Speaker-specific profiles are the planned fix for that (see the design doc).
+Like every general-purpose voice model, including RTX Voice and Krisp, it keeps sounds made by
+human voices, such as a crying child or a TV in the background. Speaker-specific voice profiles
+are planned to address this.
 
-## Release
+## FAQ
 
-`scripts/release.ps1` builds, packages with [Velopack](https://velopack.io) (installer, delta
-updates, VC++ runtime bootstrap) and publishes the version in `Cargo.toml` to GitHub Releases.
+**What can I use instead of NVIDIA RTX Voice?**
+Voice Isolation. It is free, open source, and works on any Windows PC, including those with GTX,
+AMD or Intel graphics or no dedicated GPU at all.
 
-## Build
+**Is this an alternative to NVIDIA Broadcast or Krisp?**
+For microphone noise removal, yes. NVIDIA Broadcast requires an RTX graphics card, and Krisp is a
+commercial service that needs an account. Voice Isolation is free, needs no account and runs
+entirely on your PC.
+
+**Does it work with Discord, Zoom, Teams, OBS and games?**
+Yes. It appears as a regular microphone, so any app that lets you choose a microphone can use it.
+
+**Does it need an NVIDIA or RTX graphics card?**
+No. It runs on the CPU by default and can use any DirectX 12 GPU.
+
+**Why do my other sounds get quieter during calls?**
+That is a Windows setting that RTX Voice and some call apps trigger. Voice Isolation never
+triggers it, and its "Never lower other apps' volume during calls" option turns it off entirely.
+
+## How it works
+
+Audio from your microphone is processed in 10.7 ms frames by DeepFilterNet3 (running on ONNX
+Runtime), leveled, and written to VB-CABLE, whose output appears to other apps as the
+"Voice Isolation" microphone. The full design, measurements and optimization log are in
+[docs/DESIGN.md](docs/DESIGN.md).
+
+## Building from source
+
+Requires Rust and the MSVC toolchain.
 
 ```
 cargo build --release
 ```
 
-This needs Rust and the MSVC toolchain. ONNX Runtime is linked statically, and `DirectML.dll` is
-copied next to the exe and must be shipped with it.
+`DirectML.dll` is copied next to the executable and must ship with it. To denoise a 48 kHz mono
+WAV file, run `voice-isolation.exe --process in.wav out.wav`. To package and publish a release,
+see [`scripts/release.ps1`](scripts/release.ps1). It uses [Velopack](https://velopack.io) for the
+installer and automatic updates.
 
-Evaluate with `python scripts/eval.py target/release/voice-isolation.exe`, or denoise a
-48 kHz mono file with `voice-isolation.exe --process in.wav out.wav`.
+Contributions are welcome. Open an issue or a pull request.
 
-## How it works
+## Credits
 
-See [docs/DESIGN.md](docs/DESIGN.md).
+- **Voice Isolation** by [Troy Archer](https://github.com/TroyArcher).
+- **DeepFilterNet** by Hendrik Schröter et al. (MIT / Apache-2.0). The streaming ONNX export is
+  from [torchDF](https://github.com/grazder/DeepFilterNet/tree/torchDF_main/torchDF). See
+  [models/README.md](models/README.md).
+- **VB-CABLE** by [VB-Audio Software](https://vb-audio.com/Cable/), downloaded from VB-Audio at
+  install time. It is donationware, so please consider supporting them.
+- **Velopack** for installation and updates.
 
 ## License
 
-MIT. The bundled model is DeepFilterNet3 (MIT/Apache-2.0, © Hendrik Schröter), see
-[models/README.md](models/README.md).
+[MIT](LICENSE) © 2026 Troy Archer

@@ -1,5 +1,4 @@
 use std::sync::Arc;
-use std::sync::atomic::Ordering::Relaxed;
 use std::thread;
 use std::time::Duration;
 
@@ -12,6 +11,10 @@ const REPO: &str = "https://github.com/TroyArcher/voice-isolation";
 
 fn manager() -> Option<UpdateManager> {
     UpdateManager::new(GithubSource::new(REPO, None, false), None, None).ok()
+}
+
+pub fn installed() -> bool {
+    manager().is_some()
 }
 
 pub fn spawn(shared: Arc<Shared>) {
@@ -29,12 +32,9 @@ pub fn spawn(shared: Arc<Shared>) {
     });
 }
 
-pub fn apply_and_restart(shared: &Shared, asset: &VelopackAsset) {
+pub fn apply_and_restart(asset: &VelopackAsset) {
     let Some(um) = manager() else { return };
-    shared.quit.store(true, Relaxed);
-    thread::sleep(Duration::from_millis(150));
     if um.apply_updates_and_restart(asset).is_ok() {
         std::process::exit(0);
     }
-    shared.quit.store(false, Relaxed);
 }
